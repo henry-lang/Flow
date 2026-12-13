@@ -1,5 +1,6 @@
 import AppKit
 import AVFoundation
+import AudioToolbox
 import Carbon.HIToolbox
 import Darwin
 
@@ -16,7 +17,7 @@ struct Smoke {
     @MainActor
     static func main() async throws {
         let arguments = CommandLine.arguments
-        try check(arguments.count == 3, "Expected model and sample paths.")
+        try check(arguments.count == 4, "Expected model, speech sample and meeting model paths.")
         try denyNetworkAccess()
         try checkNetworkDenial()
 
@@ -41,10 +42,75 @@ struct Smoke {
                   "A brief silent recording reached the decoder.")
         let transcript = try await whisper.transcribe(clip)
         try check(transcript.lowercased().contains("what your country can do for you"), "Unexpected transcript: \(transcript)")
-        print("On-device transcript verified: \(transcript)")
+        let automatic = try await whisper.transcribe(clip, language: .automatic)
+        try check(automatic.lowercased().contains("fellow americans"), "Automatic language detection failed.")
+        print("Forced English and automatic on-device transcription verified.")
 
         try checkHoldGestures()
         try checkDirectTyping()
+        try checkLibraryAndMixer()
+        let resources = URL(fileURLWithPath: arguments[3], isDirectory: true)
+        let sample = resources.appending(path: "two-speakers.wav")
+        if FileManager.default.fileExists(atPath: sample.path) {
+            let file = try AVAudioFile(forReading: sample)
+            let audio = AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: AVAudioFrameCount(file.length))!
+            try file.read(into: audio)
+            let frames = Array(UnsafeBufferPointer(start: audio.floatChannelData![0], count: Int(audio.frameLength)))
+            let turns = try SpeakerDiarizer.analyze(frames,
+                segmentation: resources.appending(path: "segmentation.onnx"),
+                embedding: resources.appending(path: "embedding.onnx"))
+            let labels = Set(turns.map(\.speaker))
+            try check(labels.count == 2, "Expected two speakers in the reference recording, got \(labels.count).")
+            let lines = try await whisper.transcribeTimed(frames)
+            let identified = Set(lines.compactMap { SpeakerDiarizer.speaker(for: $0, among: turns) })
+            try check(identified == labels, "Transcript timestamps did not label both speakers.")
+            print("Two anonymous speakers identified and assigned to timestamped lines offline.")
+        } else {
+            print("Run scripts/setup-meetings --test to fetch the two-speaker fixture.")
+        }
+    }
+
+    @MainActor
+    private static func checkLibraryAndMixer() throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let library = TranscriptLibrary(directory: root)
+        try library.saveDictation("A local library entry.")
+        let id = UUID()
+        let date = Date.now.addingTimeInterval(1)
+        try library.save(LibraryEntry(id: id, kind: .meeting, createdAt: date, title: "Meeting", duration: 0.1))
+        let reopened = TranscriptLibrary(directory: root)
+        try check(reopened.entries.first?.id == id && reopened.entries.last?.excerpt == "A local library entry.",
+                  "Library entries did not survive reopening.")
+        let clipboard = NSPasteboard.withUniqueName()
+        defer { clipboard.releaseGlobally() }
+        let sampleText = "A local library entry.\nWith a line break."
+        try check(TranscriptClipboard.copy(sampleText, to: clipboard), "Explicit transcript copy failed.")
+        try check(clipboard.string(forType: .string) == sampleText, "Copy changed the transcript.")
+        try check(!TranscriptClipboard.copy("", to: clipboard), "An empty transcript cleared the clipboard.")
+        let writer = try MeetingFileWriter(url: reopened.audioURL(for: id), inputRate: 48_000)
+        let buffers = AudioBufferList.allocate(maximumBuffers: 2)
+        defer { buffers.unsafeMutablePointer.deallocate() }
+        buffers.count = 2
+        var microphone = Array(repeating: Float(0.2), count: 4_800)
+        var system = Array(repeating: Float(0.3), count: 4_800)
+        microphone.withUnsafeMutableBufferPointer { mic in
+            system.withUnsafeMutableBufferPointer { speaker in
+                buffers[0] = AudioBuffer(mNumberChannels: 1, mDataByteSize: 19_200, mData: mic.baseAddress)
+                buffers[1] = AudioBuffer(mNumberChannels: 1, mDataByteSize: 19_200, mData: speaker.baseAddress)
+                writer.append(UnsafePointer(buffers.unsafeMutablePointer))
+            }
+        }
+        let duration = try writer.finish()
+        try check(abs(duration - 0.1) < 0.001, "Recording duration was incorrect.")
+        let audio = try AVAudioFile(forReading: reopened.audioURL(for: id))
+        let buffer = AVAudioPCMBuffer(pcmFormat: audio.processingFormat, frameCapacity: 2_000)!
+        try audio.read(into: buffer)
+        try check(audio.processingFormat.sampleRate == 16_000 && buffer.frameLength > 500,
+                  "The saved meeting audio format was incorrect.")
+        try check(abs(buffer.floatChannelData![0][500] - 0.5) < 0.02,
+                  "The saved meeting audio lost either the microphone or system channel.")
+        print("Local library reopening and two-input audio recording verified.")
     }
 
     private static func checkNetworkDenial() throws {

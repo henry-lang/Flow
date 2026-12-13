@@ -1,6 +1,24 @@
 import CWhisper
 import Foundation
 
+enum TranscriptionLanguage: String, CaseIterable, Sendable {
+    case english = "en"
+    case automatic = "auto"
+
+    static let preference = "transcriptionLanguage"
+
+    static var selected: Self {
+        UserDefaults.standard.string(forKey: preference).flatMap(Self.init(rawValue:)) ?? .english
+    }
+
+    var label: String {
+        switch self {
+        case .english: "English"
+        case .automatic: "Auto Detect"
+        }
+    }
+}
+
 enum TranscriptionError: LocalizedError {
     case model, decode
 
@@ -39,10 +57,19 @@ actor Whisper {
         self.model = model
     }
 
-    func transcribe(_ clip: AudioClip) throws -> String {
+    func transcribe(_ clip: AudioClip, language: TranscriptionLanguage = .selected) throws -> String {
+        try decode(clip.whisperSamples(), timestamps: false, language: language).map(\.text).joined()
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    func transcribeTimed(_ samples: [Float], language: TranscriptionLanguage = .selected) throws -> [TranscriptLine] {
+        try decode(samples, timestamps: true, language: language)
+    }
+
+    private func decode(_ input: [Float], timestamps: Bool, language: TranscriptionLanguage) throws -> [TranscriptLine] {
         guard let model else { throw TranscriptionError.model }
-        var samples = try clip.whisperSamples()
-        guard Self.hasAudibleSamples(samples) else { return "" }
+        guard Self.hasAudibleSamples(input) else { return [] }
+        var samples = input
         // Give brief utterances enough trailing context for the decoder.
         let minimumSamples = Int(AudioClip.whisperRate)
         if samples.count < minimumSamples {
@@ -57,24 +84,31 @@ actor Whisper {
         options.print_realtime = false
         options.print_timestamps = false
         options.print_special = false
-        options.no_timestamps = true
+        options.no_timestamps = !timestamps
         options.no_context = true
         options.suppress_nst = true
 
-        // "auto" selects the spoken language and continues decoding in that language.
-        let result = "auto".withCString { language in
-            options.language = language
+        let result = language.rawValue.withCString { code in
+            options.language = code
+            options.detect_language = false
+            options.translate = false
             return samples.withUnsafeBufferPointer {
                 whisper_full(model.context, options, $0.baseAddress, sampleCount)
             }
         }
         guard result == 0 else { throw TranscriptionError.decode }
 
-        return (0..<whisper_full_n_segments(model.context))
-            .compactMap { whisper_full_get_segment_text(model.context, $0) }
-            .map { String(cString: $0) }
-            .joined()
-            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let duration = Double(input.count) / AudioClip.whisperRate
+        return (0..<whisper_full_n_segments(model.context)).compactMap { segment in
+            guard let segmentText = whisper_full_get_segment_text(model.context, segment) else { return nil }
+            let raw = String(cString: segmentText)
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { return nil }
+            let text = timestamps ? trimmed : raw
+            let start = max(0, min(duration, Double(whisper_full_get_segment_t0(model.context, segment)) / 100))
+            let end = max(start, min(duration, Double(whisper_full_get_segment_t1(model.context, segment)) / 100))
+            return TranscriptLine(time: start, end: end, text: text)
+        }
     }
 
     static func hasAudibleSamples(_ samples: [Float]) -> Bool {

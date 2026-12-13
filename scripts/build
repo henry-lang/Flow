@@ -6,8 +6,11 @@ vendor=Vendor/whisper.cpp
 backend=.build/whisper
 model=.local/ggml-small-q5_1.bin
 minimum=14.0
+meeting=.local/meeting-inputs
+diarizer="$meeting/sherpa-onnx-v2.0.4-osx-universal2-static-no-tts-lib/lib"
 
-if [[ ! -f $vendor/include/whisper.h || ! -f $model ]]; then
+if [[ ! -f $vendor/include/whisper.h || ! -f $model || ! -f $diarizer/libonnxruntime.a ||
+      ! -f $meeting/segmentation.onnx || ! -f $meeting/embedding.onnx ]]; then
     echo 'Build inputs are missing. See README.md for one-time setup.' >&2
     exit 1
 fi
@@ -23,18 +26,26 @@ cmake --build "$backend" --config Release --parallel "$(sysctl -n hw.logicalcpu)
 compile() {
     xcrun swiftc -swift-version 6 -warnings-as-errors -O \
         -target "$(uname -m)-apple-macosx$minimum" \
-        -I Sources/CWhisper -Xcc "-I$vendor/include" -Xcc "-I$vendor/ggml/include" \
+        -I Sources/CWhisper -I Sources/CSherpa \
+        -Xcc "-I$vendor/include" -Xcc "-I$vendor/ggml/include" -Xcc "-I$meeting" \
         "$@" \
         "$backend/src/libwhisper.a" "$backend/ggml/src/libggml.a" \
         "$backend/ggml/src/libggml-cpu.a" "$backend/ggml/src/libggml-base.a" \
         "$backend/ggml/src/ggml-blas/libggml-blas.a" "$backend/ggml/src/ggml-metal/libggml-metal.a" \
+        "$diarizer/libsherpa-onnx-c-api.a" "$diarizer/libsherpa-onnx-core.a" \
+        "$diarizer/libsherpa-onnx-fst.a" "$diarizer/libsherpa-onnx-fstfar.a" "$diarizer/libsherpa-onnx-fstngram.a" \
+        "$diarizer/libsherpa-onnx-fstlookahead.a" "$diarizer/libsherpa-onnx-kaldifst-core.a" \
+        "$diarizer/libkaldi-native-fbank-core.a" "$diarizer/libkaldi-decoder-core.a" "$diarizer/libkaldi-native-io-core.a" \
+        "$diarizer/libkaldi-hmm-gmm-core.a" "$diarizer/libkissfft-float.a" \
+        "$diarizer/libutf8proc.a" "$diarizer/libssentencepiece_core.a" "$diarizer/libonnxruntime.a" \
         -lc++ -framework Accelerate -framework Metal -framework MetalKit
 }
 
 if [[ ${1:-} == --test ]]; then
     compile Sources/Audio.swift Sources/LocalOnly.swift Sources/Hotkey.swift Sources/TextInsertion.swift Sources/Whisper.swift \
+        Sources/Library.swift Sources/SpeakerDiarization.swift Sources/MeetingCapture.swift \
         Tests/Smoke.swift -o .build/DictationSmoke
-    exec .build/DictationSmoke "$model" "$vendor/samples/jfk.wav"
+    exec .build/DictationSmoke "$model" "$vendor/samples/jfk.wav" "$meeting"
 fi
 
 mkdir -p dist
@@ -46,6 +57,7 @@ compile Sources/*.swift -o "$app/Contents/MacOS/Dictation"
 cp Info.plist "$app/Contents/"
 cp "$model" LICENSE MODEL-LICENSE "$app/Contents/Resources/"
 cp "$vendor/LICENSE" "$app/Contents/Resources/whisper.cpp-LICENSE"
+cp "$meeting"/{segmentation.onnx,embedding.onnx,*-LICENSE} "$app/Contents/Resources/"
 identity=${DICTATION_SIGNING_IDENTITY:-}
 if [[ -z $identity && -f .local/signing-identity ]]; then
     identity=$(<.local/signing-identity)

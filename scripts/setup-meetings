@@ -1,0 +1,43 @@
+#!/bin/bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+mkdir -p .local/meeting-inputs
+cd .local/meeting-inputs
+
+fetch() {
+    local file=$1 sha=$2 url=$3
+    if [[ -f $file ]] && printf '%s  %s\n' "$sha" "$file" | shasum -a 256 --check --status; then
+        return
+    fi
+    local temp
+    temp=$(mktemp .download.XXXXXX)
+    if curl --fail --location --retry 2 "$url" --output "$temp" &&
+        printf '%s  %s\n' "$sha" "$temp" | shasum -a 256 --check; then
+        mv "$temp" "$file"
+    else
+        rm -f "$temp"
+        return 1
+    fi
+}
+
+version=v2.0.4
+releases=https://github.com/k2-fsa/sherpa-onnx/releases/download
+raw=https://raw.githubusercontent.com/k2-fsa/sherpa-onnx
+distribution="sherpa-onnx-$version-osx-universal2-static-no-tts-lib"
+model=sherpa-onnx-pyannote-segmentation-3-0
+
+fetch sherpa.tar.bz2 3e54adae580d3a170d18f200d3fcc24da48de33e82570508343f15f412fbccc2 "$releases/$version/$distribution.tar.bz2"
+fetch sherpa-c-api.h 584fab7e0a2e5efc2655fcf181f5949bf2fb506fbec0994c042cdf57b3ed277b "$raw/$version/sherpa-onnx/c-api/c-api.h"
+fetch segmentation.tar.bz2 24615ee884c897d9d2ba09bb4d30da6bb1b15e685065962db5b02e76e4996488 "$releases/speaker-segmentation-models/$model.tar.bz2"
+fetch embedding.onnx 53cab20ba8f2eb2f6e2d89ecc18e88ef3222169b61b4419cbc13666744a4574b "$releases/speaker-recongition-models/3dspeaker_speech_campplus_sv_zh_en_16k-common_advanced.onnx"
+
+tar -xjf sherpa.tar.bz2
+tar -xOf segmentation.tar.bz2 "$model/model.onnx" > segmentation.onnx
+tar -xOf segmentation.tar.bz2 "$model/LICENSE" > pyannote-LICENSE
+curl -fsSL "$raw/$version/LICENSE" -o sherpa-LICENSE
+curl -fsSL https://raw.githubusercontent.com/microsoft/onnxruntime/v1.24.4/LICENSE -o onnxruntime-LICENSE
+curl -fsSL https://raw.githubusercontent.com/alibaba-damo-academy/3D-Speaker/main/LICENSE -o 3D-Speaker-LICENSE
+
+if [[ ${1:-} == --test ]]; then
+    fetch two-speakers.wav f1c877dc01595e28be7147bf2fe38e5268147a868bf3fdb5c37b97f5940e21f3 "$releases/speaker-segmentation-models/1-two-speakers-en.wav"
+fi

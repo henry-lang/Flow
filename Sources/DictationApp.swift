@@ -1,6 +1,7 @@
 import AppKit
 import AVFoundation
 import os
+import SwiftUI
 
 @MainActor
 final class DictationApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
@@ -13,6 +14,9 @@ final class DictationApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let logger = Logger(subsystem: "local.offlinedictation.Dictation", category: "Setup")
     private let dictationLog = Logger(subsystem: "local.offlinedictation.Dictation", category: "Dictation")
     private let whisper = Whisper()
+    private let library = TranscriptLibrary()
+    private lazy var meetings = Meetings(library: library, whisper: whisper)
+    private var libraryWindow: NSWindow?
     private let pill = RecordingPill()
     private let menu = NSMenu()
     private let status = NSMenuItem(title: "", action: nil, keyEquivalent: "")
@@ -29,6 +33,7 @@ final class DictationApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private var phase = Phase.loading
     private var detail = "Loading local model…"
+    private var hasWarning = false
     private var hotkey: Hotkey?
     private var setup = Setup.accessibility {
         didSet {
@@ -53,7 +58,13 @@ final class DictationApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let quit = NSMenuItem(title: "Quit Dictation", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         quit.target = NSApp
         for row in [status, accessibility, inputMonitoring, microphonePermission, .separator(), quit] { menu.addItem(row) }
-        item.menu = menu
+        item.button?.target = self
+        item.button?.action = #selector(showLibraryOrMenu)
+        item.button?.sendAction(on: [.leftMouseUp, .rightMouseUp])
+        meetings.onStateChange = { [weak self] in
+            guard let self else { return }
+            self.updateMenuBarIcon()
+        }
 
         show(.loading, detail)
         beginPermissionCheck()
@@ -69,6 +80,68 @@ final class DictationApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 show(.unavailable, error.localizedDescription, warning: true)
             }
         }
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows: Bool) -> Bool {
+        openLibrary()
+        return false
+    }
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        switch meetings.state {
+        case .starting, .saving:
+            return .terminateCancel
+        case .recording:
+            Task {
+                await meetings.finishBeforeQuit()
+                sender.reply(toApplicationShouldTerminate: true)
+            }
+            return .terminateLater
+        default:
+            return .terminateNow
+        }
+    }
+
+    @objc private func showLibraryOrMenu() {
+        if let button = item.button, NSApp.currentEvent?.type == .rightMouseUp {
+            menu.popUp(positioning: nil, at: .zero, in: button)
+        } else {
+            openLibrary()
+        }
+    }
+
+    private func openLibrary() {
+        if libraryWindow == nil {
+            let content = LibraryView(library: library, meetings: meetings,
+                beginMeeting: { [weak self] in self?.beginMeeting() },
+                authorizeAccessibility: { [weak self] in self?.requestAccessibility() },
+                authorizeMicrophone: { [weak self] in self?.requestMicrophone() },
+                authorizeInput: { [weak self] in self?.requestInputMonitoring() },
+                showAudioSettings: { [weak self] in self?.openPrivacySettings("Privacy_ScreenCapture") })
+            let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 950, height: 640),
+                                  styleMask: [.titled, .closable, .miniaturizable, .resizable],
+                                  backing: .buffered, defer: false)
+            window.title = "Dictation"
+            let controller = NSHostingController(rootView: content)
+            controller.sizingOptions = []
+            window.contentViewController = controller
+            window.contentMinSize = NSSize(width: 730, height: 450)
+            window.setContentSize(NSSize(width: 900, height: 610))
+            window.isReleasedWhenClosed = false
+            window.center()
+            libraryWindow = window
+        }
+        NSApp.activate()
+        libraryWindow?.makeKeyAndOrderFront(nil)
+    }
+
+    private func beginMeeting() {
+        guard phase == .ready || phase == .unavailable else {
+            meetings.errorMessage = "Finish dictation before starting a meeting recording."
+            return
+        }
+        disarm()
+        Task { await meetings.start() }
     }
 
     func applicationWillTerminate(_ notification: Notification) {
@@ -158,20 +231,31 @@ final class DictationApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func show(_ phase: Phase, _ detail: String, warning: Bool = false) {
         self.phase = phase
         self.detail = detail
+        self.hasWarning = warning
+        updateMenuBarIcon()
+        refreshMenu()
+    }
+
+    private func updateMenuBarIcon() {
+        let meetingRecording = meetings.state == .recording
         let symbol: String
-        switch phase {
-        case .recording: symbol = "record.circle.fill"
-        case .loading, .transcribing: symbol = "hourglass"
-        case .ready, .unavailable: symbol = warning ? "exclamationmark.circle" : "waveform"
+        if meetingRecording {
+            symbol = "record.circle.fill"
+        } else {
+            switch phase {
+            case .recording: symbol = "record.circle.fill"
+            case .loading, .transcribing: symbol = "hourglass"
+            case .ready, .unavailable: symbol = hasWarning ? "exclamationmark.circle" : "waveform"
+            }
         }
-        let description = "Dictation · \(detail)"
+
+        let description = "Dictation · \(meetingRecording ? "Meeting recording" : detail)"
         let image = NSImage(systemSymbolName: symbol, accessibilityDescription: description)
         image?.isTemplate = true
         item.button?.image = image
-        item.button?.contentTintColor = phase == .recording ? .systemRed : nil
+        item.button?.contentTintColor = phase == .recording || meetingRecording ? .systemRed : nil
         item.button?.toolTip = description
         item.button?.setAccessibilityLabel(description)
-        refreshMenu()
     }
 
     private func handle(_ action: HoldGesture.Action) {
@@ -182,7 +266,7 @@ final class DictationApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         switch action {
         case .press(let key):
-            guard phase == .ready, setup == .ready else { return }
+            guard phase == .ready, setup == .ready, !meetings.isUsingMicrophone else { return }
             armedKey = key
             // Give ordinary keyboard chords time to cancel before activating the microphone.
             pendingStart = Task { [weak self] in
@@ -225,6 +309,7 @@ final class DictationApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func startRecording(locked: Bool) {
+        guard !meetings.isUsingMicrophone else { return }
         guard let target = TextTarget() else {
             showFailure("Focus an editable text field", reason: "noEditableTarget")
             return
@@ -276,7 +361,7 @@ final class DictationApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
 
         show(.transcribing, "Transcribing locally…")
-        pill.showStatus("Transcribing…")
+        pill.showLoading()
         processing = Task {
             defer { processing = nil }
             do {
@@ -286,6 +371,15 @@ final class DictationApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     showFailure("No speech detected", reason: "emptyTranscript")
                     return
                 }
+                if UserDefaults.standard.object(forKey: "saveDictations") as? Bool ?? true {
+                    do {
+                        try library.saveDictation(text)
+                    } catch {
+                        dictationLog.error("Could not save the local transcript.")
+                    }
+                }
+                await pill.fadeBeforeInsertion()
+                guard !Task.isCancelled else { return }
                 let result = await target.insert(text)
                 if let message = result.message {
                     showFailure(message, reason: result.rawValue)

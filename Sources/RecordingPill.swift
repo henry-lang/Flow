@@ -8,6 +8,8 @@ final class RecordingPill {
     private let waveform: WaveformView
     private var animation: Task<Void, Never>?
     private var display: NSScreen?
+    private var loadingStarted: TimeInterval?
+    private let morphDuration = 0.22
 
     init() {
         let frame = NSRect(origin: .zero, size: Self.size)
@@ -42,7 +44,45 @@ final class RecordingPill {
         panel.setAccessibilityLabel("Dictation locked. Tap Control to finish.")
     }
 
+    func showLoading() {
+        animation?.cancel()
+        let start = ProcessInfo.processInfo.systemUptime
+        loadingStarted = start
+        panel.setAccessibilityLabel("Transcribing locally")
+        let reducedMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        animation = Task { [weak self] in
+            while !Task.isCancelled, let self {
+                let elapsed = ProcessInfo.processInfo.systemUptime - start
+                let fraction = reducedMotion ? 1 : min(1, elapsed / morphDuration)
+                let progress = fraction * fraction * (3 - 2 * fraction)
+                sizePanel(width: Self.size.width - (Self.size.width - Self.size.height) * progress)
+                waveform.loadingProgress = progress
+                waveform.spinnerAngle = reducedMotion ? 35 : elapsed * 360 / 0.85
+                try? await Task.sleep(for: .milliseconds(16))
+            }
+        }
+    }
+
+    func fadeBeforeInsertion() async {
+        guard let loadingStarted, panel.isVisible else { hide(); return }
+        let reducedMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        let remaining = morphDuration - (ProcessInfo.processInfo.systemUptime - loadingStarted)
+        if !reducedMotion, remaining > 0 { try? await Task.sleep(for: .seconds(remaining)) }
+        guard !Task.isCancelled else { hide(); return }
+
+        let start = ProcessInfo.processInfo.systemUptime
+        let duration = reducedMotion ? 0.06 : 0.13
+        while !Task.isCancelled {
+            let progress = min(1, (ProcessInfo.processInfo.systemUptime - start) / duration)
+            panel.alphaValue = 1 - progress * progress * (3 - 2 * progress)
+            if progress == 1 { break }
+            try? await Task.sleep(for: .milliseconds(16))
+        }
+        hide()
+    }
+
     func showStatus(_ message: String, dismissAfter delay: Duration? = nil) {
+        waveform.reset()
         waveform.message = message
         let width = (message as NSString).size(withAttributes: WaveformView.messageStyle).width
         present(width: max(Self.size.width, ceil(width) + 24), label: message)
@@ -57,18 +97,26 @@ final class RecordingPill {
     private func present(width: CGFloat, label: String) {
         animation?.cancel()
         animation = nil
-        guard let display = display ?? NSScreen.main ?? NSScreen.screens.first else { return }
-        let workArea = display.visibleFrame
-        panel.setContentSize(NSSize(width: width, height: Self.size.height))
-        panel.setFrameOrigin(NSPoint(x: (workArea.midX - width / 2).rounded(), y: workArea.minY + 14))
+        loadingStarted = nil
+        sizePanel(width: width)
+        panel.alphaValue = 1
         panel.setAccessibilityLabel(label)
         panel.orderFrontRegardless()
+    }
+
+    private func sizePanel(width: CGFloat) {
+        guard let display = display ?? NSScreen.main ?? NSScreen.screens.first else { return }
+        let workArea = display.visibleFrame
+        let frame = NSRect(x: workArea.midX - width / 2, y: workArea.minY + 14,
+                           width: width, height: Self.size.height)
+        if panel.frame != frame { panel.setFrame(frame, display: true) }
     }
 
     func hide() {
         animation?.cancel()
         animation = nil
         panel.orderOut(nil)
+        loadingStarted = nil
         display = nil
     }
 }
@@ -82,6 +130,8 @@ final class WaveformView: NSView {
     private static let barCount = 15
     var message: String? { didSet { needsDisplay = true } }
     var isLocked = false
+    var loadingProgress: CGFloat = 0 { didSet { needsDisplay = true } }
+    var spinnerAngle: CGFloat = 0 { didSet { needsDisplay = true } }
     private var lockProgress: CGFloat = 0
     private var levels = Array(repeating: CGFloat(0), count: barCount)
 
@@ -89,6 +139,7 @@ final class WaveformView: NSView {
         message = nil
         isLocked = false
         lockProgress = 0
+        loadingProgress = 0
         levels = Array(repeating: 0, count: Self.barCount)
         needsDisplay = true
     }
@@ -120,7 +171,9 @@ final class WaveformView: NSView {
             return
         }
 
-        if lockProgress > 0 { drawLock() }
+        if loadingProgress > 0 { drawSpinner() }
+        guard loadingProgress < 1 else { return }
+        if lockProgress > 0, loadingProgress < 0.45 { drawLock() }
 
         let barWidth: CGFloat = 2.5
         let pitch: CGFloat = 5
@@ -128,12 +181,32 @@ final class WaveformView: NSView {
         for (index, level) in levels.enumerated() {
             let distance = CGFloat(index) - middle
             let envelope = 1 - abs(distance) / (middle + 1) * 0.73
-            let height = 2.5 + 18 * level * envelope
+            let edgeFade = max(0, 1 - loadingProgress * (1.15 + abs(distance) / 4))
+            let height = (2.5 + 18 * level * envelope) * (1 - loadingProgress * 0.25)
             let bar = NSRect(x: bounds.midX + 10 * lockProgress + distance * pitch - barWidth / 2,
                              y: bounds.midY - height / 2, width: barWidth, height: height)
-            NSColor(white: 1, alpha: 0.64 + 0.36 * envelope).setFill()
+            NSColor(white: 1, alpha: (0.64 + 0.36 * envelope) * edgeFade).setFill()
             NSBezierPath(roundedRect: bar, xRadius: barWidth / 2, yRadius: barWidth / 2).fill()
         }
+    }
+
+    private func drawSpinner() {
+        let alpha = max(0, (loadingProgress - 0.3) / 0.7)
+        let center = NSPoint(x: bounds.midX, y: bounds.midY)
+        let radius: CGFloat = 5.4
+        let track = NSBezierPath(ovalIn: NSRect(x: center.x - radius, y: center.y - radius,
+                                                width: 2 * radius, height: 2 * radius))
+        track.lineWidth = 1.55
+        NSColor(white: 1, alpha: 0.24 * alpha).setStroke()
+        track.stroke()
+
+        let arc = NSBezierPath()
+        arc.appendArc(withCenter: center, radius: radius, startAngle: -spinnerAngle,
+                      endAngle: -spinnerAngle + 112)
+        arc.lineCapStyle = .round
+        arc.lineWidth = 1.55
+        NSColor(white: 1, alpha: alpha).setStroke()
+        arc.stroke()
     }
 
     private func drawLock() {
@@ -143,7 +216,7 @@ final class WaveformView: NSView {
         let shackle = NSBezierPath(roundedRect: NSRect(x: x - 3.1 * size, y: y - 1 * size,
                                                        width: 6.2 * size, height: 7.4 * size),
                                   xRadius: 3 * size, yRadius: 3 * size)
-        NSColor(white: 1, alpha: lockProgress).set()
+        NSColor(white: 1, alpha: lockProgress * max(0, 1 - loadingProgress * 2.2)).set()
         shackle.lineWidth = 1.4
         shackle.stroke()
         NSBezierPath(roundedRect: NSRect(x: x - 4.5 * size, y: y - 5.3 * size,
