@@ -46,5 +46,10 @@ compile Sources/*.swift -o "$app/Contents/MacOS/Dictation"
 cp Info.plist "$app/Contents/"
 cp "$model" LICENSE MODEL-LICENSE "$app/Contents/Resources/"
 cp "$vendor/LICENSE" "$app/Contents/Resources/whisper.cpp-LICENSE"
-codesign --force --sign - "$app"
+identity=${DICTATION_SIGNING_IDENTITY:-}
+if [[ -z $identity && -f .local/signing-identity ]]; then
+    identity=$(<.local/signing-identity)
+fi
+codesign --force --sign "${identity:--}" --timestamp=none "$app"
+codesign --verify --strict "$app"
 ditto "$app" dist/Dictation.app

@@ -1,16 +1,25 @@
 import AppKit
 import AVFoundation
+import os
 
 @MainActor
 final class DictationApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private enum Phase: Equatable { case loading, ready, recording, transcribing, unavailable }
 
+    private enum Setup: String {
+        case accessibility, inputMonitoring, listenerUnavailable, microphone, ready
+    }
+
+    private let logger = Logger(subsystem: "local.offlinedictation.Dictation", category: "Setup")
     private let whisper = Whisper()
     private let pill = RecordingPill()
     private let menu = NSMenu()
     private let status = NSMenuItem(title: "", action: nil, keyEquivalent: "")
     private let accessibility = NSMenuItem(
         title: "Enable Accessibility…", action: #selector(requestAccessibility), keyEquivalent: ""
+    )
+    private let inputMonitoring = NSMenuItem(
+        title: "Enable Input Monitoring…", action: #selector(requestInputMonitoring), keyEquivalent: ""
     )
     private let microphonePermission = NSMenuItem(
         title: "Enable Microphone…", action: #selector(requestMicrophone), keyEquivalent: ""
@@ -20,6 +29,11 @@ final class DictationApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var phase = Phase.loading
     private var detail = "Loading local model…"
     private var hotkey: Hotkey?
+    private var setup = Setup.accessibility {
+        didSet {
+            if oldValue != setup { logger.notice("Permissions and keyboard listener: \(self.setup.rawValue, privacy: .public)") }
+        }
+    }
     private var microphone: Microphone?
     private var target: TextTarget?
     private var permissionCheck: Task<Void, Never>?
@@ -31,14 +45,16 @@ final class DictationApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.delegate = self
         menu.autoenablesItems = false
         accessibility.target = self
+        inputMonitoring.target = self
         microphonePermission.target = self
         let quit = NSMenuItem(title: "Quit Dictation", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         quit.target = NSApp
-        for row in [status, accessibility, microphonePermission, .separator(), quit] { menu.addItem(row) }
+        for row in [status, accessibility, inputMonitoring, microphonePermission, .separator(), quit] { menu.addItem(row) }
         item.menu = menu
 
         show(.loading, detail)
         beginPermissionCheck()
+        logger.notice("Startup setup: \(self.setup.rawValue, privacy: .public)")
         Task {
             do {
                 guard let url = Bundle.main.url(forResource: "ggml-small-q5_1", withExtension: "bin") else {
@@ -63,51 +79,74 @@ final class DictationApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func menuWillOpen(_ menu: NSMenu) {
-        updateHotkey()
-        refreshMenu()
+        updatePermissions()
     }
 
     private func refreshMenu() {
         status.title = detail
         status.isEnabled = false
-        accessibility.isHidden = AXIsProcessTrusted()
+        accessibility.isHidden = setup != .accessibility
+        inputMonitoring.isHidden = setup != .inputMonitoring && setup != .listenerUnavailable
         microphonePermission.isHidden = AVCaptureDevice.authorizationStatus(for: .audio) == .authorized
     }
 
-    private func updateHotkey() {
+    private func updatePermissions() {
+        let previous = setup
         if AXIsProcessTrusted() {
-            if hotkey == nil { hotkey = Hotkey { [weak self] in self?.handle($0) } }
-        } else if let hotkey {
-            hotkey.unregister()
-            self.hotkey = nil
-            handle(.cancel)
+            if hotkey?.isActive != true {
+                removeHotkey()
+                hotkey = Hotkey { [weak self] in self?.handle($0) }
+            }
+
+            if hotkey?.isActive != true {
+                setup = CGPreflightListenEventAccess() ? .listenerUnavailable : .inputMonitoring
+            } else {
+                setup = AVCaptureDevice.authorizationStatus(for: .audio) == .authorized ? .ready : .microphone
+            }
+        } else {
+            setup = .accessibility
+            removeHotkey()
         }
+
+        if phase == .ready, setup != previous {
+            showReady()
+        } else {
+            refreshMenu()
+        }
+    }
+
+    private func removeHotkey() {
+        guard let hotkey else { return }
+        hotkey.unregister()
+        self.hotkey = nil
+        handle(.cancel)
     }
 
     private func beginPermissionCheck() {
         permissionCheck?.cancel()
+        updatePermissions()
+        guard setup != .ready else { return }
         permissionCheck = Task { [weak self] in
-            // Check for the grant while the user is in System Settings.
             for _ in 0..<120 {
-                guard !Task.isCancelled, let self else { break }
-                self.updateHotkey()
-                if self.hotkey != nil {
-                    if self.phase == .ready { self.showReady() }
-                    break
-                }
                 try? await Task.sleep(for: .seconds(1))
+                guard !Task.isCancelled, let self else { break }
+                self.updatePermissions()
+                if self.setup == .ready { break }
             }
         }
     }
 
     private func showReady() {
-        if !AXIsProcessTrusted() {
-            show(.ready, "Enable Accessibility to use Fn or Control.", warning: true)
-        } else if AVCaptureDevice.authorizationStatus(for: .audio) != .authorized {
+        switch setup {
+        case .accessibility:
+            show(.ready, "Dictation needs Accessibility access.", warning: true)
+        case .inputMonitoring:
+            show(.ready, "Dictation needs Input Monitoring for Fn and Control.", warning: true)
+        case .listenerUnavailable:
+            show(.ready, "Keyboard listener unavailable. Quit and reopen Dictation.", warning: true)
+        case .microphone:
             show(.ready, "Enable the microphone to dictate.", warning: true)
-        } else if hotkey == nil {
-            show(.ready, "Could not register Fn or Control.", warning: true)
-        } else {
+        case .ready:
             show(.ready, Hotkey.label)
         }
     }
@@ -134,7 +173,7 @@ final class DictationApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func handle(_ action: HoldGesture.Action) {
         switch action {
         case .press:
-            guard phase == .ready, AVCaptureDevice.authorizationStatus(for: .audio) == .authorized else { return }
+            guard phase == .ready, setup == .ready else { return }
             // A short grace period lets ordinary modifier chords pass without turning on the microphone.
             pendingStart = Task { [weak self] in
                 try? await Task.sleep(for: .milliseconds(125))
@@ -212,10 +251,20 @@ final class DictationApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc private func requestAccessibility() {
         let options = ["AXTrustedCheckOptionPrompt": true] as CFDictionary
-        if !AXIsProcessTrustedWithOptions(options), phase == .ready {
-            show(.ready, "Allow Dictation under Accessibility in System Settings.", warning: true)
-        }
+        if !AXIsProcessTrustedWithOptions(options) { openPrivacySettings("Privacy_Accessibility") }
         beginPermissionCheck()
+    }
+
+    @objc private func requestInputMonitoring() {
+        if !CGPreflightListenEventAccess() { _ = CGRequestListenEventAccess() }
+        if hotkey?.isActive != true { openPrivacySettings("Privacy_ListenEvent") }
+        beginPermissionCheck()
+    }
+
+    private func openPrivacySettings(_ pane: String) {
+        if let settings = URL(string: "x-apple.systempreferences:com.apple.preference.security?\(pane)") {
+            NSWorkspace.shared.open(settings)
+        }
     }
 
     @objc private func requestMicrophone() {
@@ -223,12 +272,10 @@ final class DictationApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
             switch AVCaptureDevice.authorizationStatus(for: .audio) {
             case .notDetermined: _ = await AVCaptureDevice.requestAccess(for: .audio)
             case .denied, .restricted:
-                if let settings = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone") {
-                    NSWorkspace.shared.open(settings)
-                }
+                openPrivacySettings("Privacy_Microphone")
             default: break
             }
-            if phase == .ready { showReady() }
+            beginPermissionCheck()
         }
     }
 }

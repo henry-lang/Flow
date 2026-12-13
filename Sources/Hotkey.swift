@@ -54,36 +54,99 @@ final class Hotkey {
 
     private let action: @MainActor (HoldGesture.Action) -> Void
     private var gesture = HoldGesture()
-    private var global: Any?
-    private var local: Any?
+    private var tap: CFMachPort?
+    private var source: CFRunLoopSource?
+    private var mouseMonitors: [Any] = []
+
+    var isActive: Bool {
+        tap.map { CFMachPortIsValid($0) && CGEvent.tapIsEnabled(tap: $0) } ?? false
+    }
 
     init?(action: @escaping @MainActor (HoldGesture.Action) -> Void) {
         self.action = action
-        // Observe shortcut use without consuming Fn, Control, or their chords.
-        let mask: NSEvent.EventTypeMask = [.flagsChanged, .keyDown, .leftMouseDown, .rightMouseDown, .otherMouseDown]
-        guard let global = NSEvent.addGlobalMonitorForEvents(matching: mask, handler: { [weak self] event in
-            MainActor.assumeIsolated { self?.handle(event) }
-        }) else { return nil }
-        self.global = global
-        local = NSEvent.addLocalMonitorForEvents(matching: mask) { [weak self] event in
-            self?.handle(event)
-            return event
+        // A keyboard-only mask makes denied keyboard access fail registration.
+        let events = [CGEventType.flagsChanged, .keyDown]
+        let mask = events.reduce(CGEventMask(0)) { $0 | (1 << $1.rawValue) }
+        let context = Unmanaged.passUnretained(self).toOpaque()
+        let callback: CGEventTapCallBack = { _, type, event, context in
+            if let context {
+                MainActor.assumeIsolated {
+                    Unmanaged<Hotkey>.fromOpaque(context).takeUnretainedValue().handle(type, event: event)
+                }
+            }
+            return Unmanaged.passUnretained(event)
         }
+
+        // Accessibility may already cover keyboard events. Try the passive tap first.
+        for option in [CGEventTapOptions.listenOnly, .defaultTap] {
+            guard let tap = CGEvent.tapCreate(tap: .cgSessionEventTap, place: .headInsertEventTap,
+                                             options: option, eventsOfInterest: mask,
+                                             callback: callback, userInfo: context),
+                  let source = CFMachPortCreateRunLoopSource(nil, tap, 0) else { continue }
+            self.tap = tap
+            self.source = source
+            CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
+            CGEvent.tapEnable(tap: tap, enable: true)
+            if isActive {
+                monitorMouse()
+                return
+            }
+            unregister()
+        }
+        return nil
     }
 
     func unregister() {
-        if let global { NSEvent.removeMonitor(global) }
-        if let local { NSEvent.removeMonitor(local) }
-        global = nil
-        local = nil
+        mouseMonitors.forEach(NSEvent.removeMonitor)
+        mouseMonitors.removeAll()
+        if let source { CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes) }
+        if let tap { CFMachPortInvalidate(tap) }
+        source = nil
+        tap = nil
     }
 
-    private func handle(_ event: NSEvent) {
-        let change = if event.type == .flagsChanged {
-            gesture.flagsChanged(keyCode: event.keyCode, flags: event.modifierFlags)
-        } else {
-            gesture.interrupt()
+    private func handle(_ type: CGEventType, event: CGEvent) {
+        let change: HoldGesture.Action?
+        switch type {
+        case .flagsChanged:
+            let code = UInt16(truncatingIfNeeded: event.getIntegerValueField(.keyboardEventKeycode))
+            let flags = NSEvent.ModifierFlags(rawValue: UInt(event.flags.rawValue))
+            change = gesture.flagsChanged(keyCode: code, flags: flags)
+        case .keyDown:
+            change = gesture.interrupt()
+        case .tapDisabledByTimeout, .tapDisabledByUserInput:
+            change = gesture.interrupt()
+            gesture = HoldGesture()
+            if let tap { CGEvent.tapEnable(tap: tap, enable: true) }
+        default:
+            return
         }
-        if let change { action(change) }
+
+        // Leave the event callback before starting or stopping the microphone.
+        deliver(change)
+    }
+
+    private func monitorMouse() {
+        let mask: NSEvent.EventTypeMask = [.leftMouseDown, .rightMouseDown, .otherMouseDown]
+        let global = NSEvent.addGlobalMonitorForEvents(matching: mask) { [weak self] _ in
+            MainActor.assumeIsolated { self?.interrupt() }
+        }
+        let local = NSEvent.addLocalMonitorForEvents(matching: mask) { [weak self] event in
+            self?.interrupt()
+            return event
+        }
+        mouseMonitors = [global, local].compactMap { $0 }
+    }
+
+    private func interrupt() {
+        let change = gesture.interrupt()
+        deliver(change)
+    }
+
+    private func deliver(_ change: HoldGesture.Action?) {
+        guard let change else { return }
+        DispatchQueue.main.async { [weak self] in
+            if self?.tap != nil { self?.action(change) }
+        }
     }
 }

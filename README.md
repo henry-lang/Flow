@@ -5,7 +5,7 @@ A Swift menu bar app for dictating into the focused text field on macOS. It uses
 ## Use Dictation
 
 1. Open `dist/Dictation.app` and look for the waveform in the menu bar.
-2. Use the app's **Enable Accessibility…** and **Enable Microphone…** menu items to grant the macOS permissions for the shortcut, direct text entry, and recording.
+2. Use **Enable Accessibility…** and **Enable Microphone…** in the menu. If the menu also shows **Enable Input Monitoring…**, macOS requires that permission for the keyboard listener.
 3. Click an editable text field. Hold **Fn** or either **Control** key until a black pill with a white waveform appears near the bottom of the screen.
 4. Speak, then release the key. Dictation inserts the result at the cursor or replaces the selection. The clipboard stays untouched.
 
@@ -24,7 +24,9 @@ git submodule update --init --depth 1
 open dist/Dictation.app
 ```
 
-The first two commands fetch the pinned engine source and roughly 190 MB of model weights. Keep those inputs to rebuild offline. The ad hoc signed local bundle already includes its model and can be copied to another compatible Mac without fetching anything on launch.
+The first two commands fetch the pinned engine source and roughly 190 MB of model weights. Keep those inputs to rebuild offline. The local bundle already includes its model. Launching it requires no downloads.
+
+Set `DICTATION_SIGNING_IDENTITY` or put an Apple Development signing identity in `.local/signing-identity` to keep a consistent signing identity across rebuilds. Without one, builds are ad hoc signed and macOS may require you to remove the previous Dictation entry in **System Settings → Privacy & Security → Accessibility** and authorize the new build.
 
 Run `./scripts/build --test` to check network denial, on-device speech transcription, hold and release behavior, and direct Unicode entry into a test text view.
 
