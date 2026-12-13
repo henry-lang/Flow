@@ -11,6 +11,7 @@ final class DictationApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private let logger = Logger(subsystem: "local.offlinedictation.Dictation", category: "Setup")
+    private let dictationLog = Logger(subsystem: "local.offlinedictation.Dictation", category: "Dictation")
     private let whisper = Whisper()
     private let pill = RecordingPill()
     private let menu = NSMenu()
@@ -38,6 +39,8 @@ final class DictationApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var target: TextTarget?
     private var permissionCheck: Task<Void, Never>?
     private var pendingStart: Task<Void, Never>?
+    private var armedKey: HoldGesture.Key?
+    private var isLocked = false
     private var recordingLimit: Task<Void, Never>?
     private var processing: Task<Void, Never>?
 
@@ -119,7 +122,8 @@ final class DictationApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         guard let hotkey else { return }
         hotkey.unregister()
         self.hotkey = nil
-        handle(.cancel)
+        disarm()
+        if phase == .recording { stopRecording(insert: false) }
     }
 
     private func beginPermissionCheck() {
@@ -171,26 +175,58 @@ final class DictationApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func handle(_ action: HoldGesture.Action) {
+        if isLocked {
+            if action == .release(.control, tapped: true) { stopRecording(insert: true) }
+            return
+        }
+
         switch action {
-        case .press:
+        case .press(let key):
             guard phase == .ready, setup == .ready else { return }
-            // A short grace period lets ordinary modifier chords pass without turning on the microphone.
+            armedKey = key
+            // Give ordinary keyboard chords time to cancel before activating the microphone.
             pendingStart = Task { [weak self] in
                 try? await Task.sleep(for: .milliseconds(125))
                 guard !Task.isCancelled else { return }
                 self?.pendingStart = nil
-                self?.startRecording()
+                self?.startRecording(locked: false)
             }
-        case .release, .cancel:
-            pendingStart?.cancel()
-            pendingStart = nil
-            if phase == .recording { stopRecording(insert: action == .release) }
+        case .release(let key, let tapped):
+            guard armedKey == key else { return }
+            disarm()
+            if tapped, key == .control {
+                if phase == .recording {
+                    lockRecording()
+                } else if phase == .ready {
+                    startRecording(locked: true)
+                }
+            } else if phase == .recording {
+                stopRecording(insert: true)
+            }
+        case .cancel(let key):
+            guard armedKey == key else { return }
+            disarm()
+            if phase == .recording { stopRecording(insert: false) }
         }
     }
 
-    private func startRecording() {
+    private func disarm() {
+        armedKey = nil
+        pendingStart?.cancel()
+        pendingStart = nil
+    }
+
+    private func lockRecording() {
+        isLocked = true
+        recordingLimit?.cancel()
+        recordingLimit = nil
+        pill.lock()
+        show(.recording, "Listening. Tap Control to finish.")
+    }
+
+    private func startRecording(locked: Bool) {
         guard let target = TextTarget() else {
-            show(.ready, "Focus an editable text field to dictate.", warning: true)
+            showFailure("Focus an editable text field", reason: "noEditableTarget")
             return
         }
         let microphone = Microphone()
@@ -205,48 +241,69 @@ final class DictationApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         self.microphone = microphone
         show(.recording, "Listening. Release to insert.")
         pill.show(on: target.screen, microphone: microphone)
+        if locked {
+            lockRecording()
+            return
+        }
+
         recordingLimit = Task { [weak self] in
-            try? await Task.sleep(for: .seconds(AudioClip.maximumSeconds))
+            try? await Task.sleep(for: .seconds(90))
             guard !Task.isCancelled, let self else { return }
             self.stopRecording(insert: false)
-            self.show(.ready, "Recording reached the 90-second limit.", warning: true)
+            self.showFailure("Recording reached the 90-second limit", reason: "recordingLimit")
         }
     }
 
     private func stopRecording(insert: Bool) {
         guard let microphone else { return }
-        pill.hide()
+        isLocked = false
+        disarm()
         recordingLimit?.cancel()
         recordingLimit = nil
         let target = self.target
         self.target = nil
         self.microphone = nil
         let clip = microphone.stop()
-        guard insert else { showReady(); return }
-        guard let target, target.canInsert() else {
-            show(.ready, "The original text field is no longer focused.", warning: true)
+        guard insert else {
+            pill.hide()
+            dictationLog.notice("Dictation canceled by another input.")
+            showReady()
+            return
+        }
+        guard let target, target.canFinishRecording() else {
+            showFailure("Original text field lost focus", reason: "targetChangedAtRelease")
             return
         }
 
         show(.transcribing, "Transcribing locally…")
+        pill.showStatus("Transcribing…")
         processing = Task {
             defer { processing = nil }
             do {
                 let text = try await whisper.transcribe(clip)
                 guard !Task.isCancelled else { return }
                 guard !text.isEmpty else {
-                    show(.ready, "No speech detected.", warning: true)
+                    showFailure("No speech detected", reason: "emptyTranscript")
                     return
                 }
-                if await target.insert(text) {
-                    showReady()
+                let result = await target.insert(text)
+                if let message = result.message {
+                    showFailure(message, reason: result.rawValue)
                 } else {
-                    show(.ready, "Could not insert into the original text field.", warning: true)
+                    dictationLog.notice("Dictation result: \(result.rawValue, privacy: .public)")
+                    pill.hide()
+                    showReady()
                 }
             } catch {
-                show(.ready, error.localizedDescription, warning: true)
+                showFailure("Could not transcribe this recording", reason: "decodeError")
             }
         }
+    }
+
+    private func showFailure(_ message: String, reason: String) {
+        dictationLog.notice("Dictation result: \(reason, privacy: .public)")
+        show(.ready, message, warning: true)
+        pill.showStatus(message, dismissAfter: .seconds(2))
     }
 
     @objc private func requestAccessibility() {

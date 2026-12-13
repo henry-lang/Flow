@@ -9,7 +9,9 @@ A Swift menu bar app for dictating into the focused text field on macOS. It uses
 3. Click an editable text field. Hold **Fn** or either **Control** key until a black pill with a white waveform appears near the bottom of the screen.
 4. Speak, then release the key. Dictation inserts the result at the cursor or replaces the selection. The clipboard stays untouched.
 
-Using the held key in another shortcut cancels dictation and lets that shortcut work normally. Text is only sent to the original field if it is still focused. Dictation cancels a recording if it reaches 90 seconds.
+For hands-free dictation, tap **Control** once. A lock appears next to the waveform and recording continues until you tap **Control** again. **Fn** stays hold-only.
+
+Using the held key in another shortcut cancels dictation and lets that shortcut work normally. Text is only sent to the original field if it is still focused. Hold-to-dictate recordings have a 90-second limit. Locked recordings end on the next Control tap.
 
 If pressing Fn also opens a macOS feature such as the Emoji picker, choose **Do Nothing** for the Fn/Globe action in **System Settings → Keyboard**.
 

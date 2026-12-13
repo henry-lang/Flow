@@ -41,8 +41,15 @@ actor Whisper {
 
     func transcribe(_ clip: AudioClip) throws -> String {
         guard let model else { throw TranscriptionError.model }
-        let samples = try clip.whisperSamples()
+        var samples = try clip.whisperSamples()
         guard Self.hasAudibleSamples(samples) else { return "" }
+        // Give brief utterances enough trailing context for the decoder.
+        let minimumSamples = Int(AudioClip.whisperRate)
+        if samples.count < minimumSamples {
+            samples.append(contentsOf: repeatElement(0, count: minimumSamples - samples.count))
+        }
+
+        guard let sampleCount = Int32(exactly: samples.count) else { throw TranscriptionError.decode }
 
         var options = whisper_full_default_params(WHISPER_SAMPLING_GREEDY)
         options.n_threads = Int32(max(1, min(6, ProcessInfo.processInfo.activeProcessorCount)))
@@ -58,7 +65,7 @@ actor Whisper {
         let result = "auto".withCString { language in
             options.language = language
             return samples.withUnsafeBufferPointer {
-                whisper_full(model.context, options, $0.baseAddress, Int32($0.count))
+                whisper_full(model.context, options, $0.baseAddress, sampleCount)
             }
         }
         guard result == 0 else { throw TranscriptionError.decode }
@@ -71,8 +78,8 @@ actor Whisper {
     }
 
     static func hasAudibleSamples(_ samples: [Float]) -> Bool {
-        guard samples.count >= 4_800 else { return false }
         let window = 1_600
+        guard samples.count >= window else { return false }
         let minimumMeanSquare: Float = 0.0025 * 0.0025
         return stride(from: 0, through: samples.count - window, by: window).contains { start in
             samples[start..<(start + window)].reduce(Float(0)) { $0 + $1 * $1 }

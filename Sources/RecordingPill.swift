@@ -2,13 +2,15 @@ import AppKit
 
 @MainActor
 final class RecordingPill {
+    private static let size = NSSize(width: 116, height: 30)
+
     private let panel: NSPanel
     private let waveform: WaveformView
     private var animation: Task<Void, Never>?
+    private var display: NSScreen?
 
     init() {
-        let size = NSSize(width: 144, height: 36)
-        let frame = NSRect(origin: .zero, size: size)
+        let frame = NSRect(origin: .zero, size: Self.size)
         waveform = WaveformView(frame: frame)
         panel = NSPanel(contentRect: frame, styleMask: [.nonactivatingPanel, .borderless],
                         backing: .buffered, defer: true)
@@ -24,15 +26,9 @@ final class RecordingPill {
     }
 
     func show(on screen: NSScreen?, microphone: Microphone) {
-        guard let screen = screen ?? NSScreen.screens.first else { return }
-        let workArea = screen.visibleFrame
-        panel.setFrameOrigin(NSPoint(
-            x: (workArea.midX - panel.frame.width / 2).rounded(),
-            y: workArea.minY + 14
-        ))
+        display = screen ?? NSScreen.main
         waveform.reset()
-        panel.orderFrontRegardless()
-        animation?.cancel()
+        present(width: Self.size.width, label: "Dictation is listening")
         animation = Task { [weak waveform, weak microphone] in
             while !Task.isCancelled, let waveform, let microphone {
                 waveform.update(rms: microphone.inputRMS)
@@ -41,19 +37,58 @@ final class RecordingPill {
         }
     }
 
+    func lock() {
+        waveform.isLocked = true
+        panel.setAccessibilityLabel("Dictation locked. Tap Control to finish.")
+    }
+
+    func showStatus(_ message: String, dismissAfter delay: Duration? = nil) {
+        waveform.message = message
+        let width = (message as NSString).size(withAttributes: WaveformView.messageStyle).width
+        present(width: max(Self.size.width, ceil(width) + 24), label: message)
+        if let delay {
+            animation = Task { [weak self] in
+                try? await Task.sleep(for: delay)
+                if !Task.isCancelled { self?.hide() }
+            }
+        }
+    }
+
+    private func present(width: CGFloat, label: String) {
+        animation?.cancel()
+        animation = nil
+        guard let display = display ?? NSScreen.main ?? NSScreen.screens.first else { return }
+        let workArea = display.visibleFrame
+        panel.setContentSize(NSSize(width: width, height: Self.size.height))
+        panel.setFrameOrigin(NSPoint(x: (workArea.midX - width / 2).rounded(), y: workArea.minY + 14))
+        panel.setAccessibilityLabel(label)
+        panel.orderFrontRegardless()
+    }
+
     func hide() {
         animation?.cancel()
         animation = nil
         panel.orderOut(nil)
+        display = nil
     }
 }
 
 @MainActor
 final class WaveformView: NSView {
+    static let messageStyle: [NSAttributedString.Key: Any] = [
+        .font: NSFont.systemFont(ofSize: 11, weight: .medium), .foregroundColor: NSColor.white
+    ]
+
     private static let barCount = 15
+    var message: String? { didSet { needsDisplay = true } }
+    var isLocked = false
+    private var lockProgress: CGFloat = 0
     private var levels = Array(repeating: CGFloat(0), count: barCount)
 
     func reset() {
+        message = nil
+        isLocked = false
+        lockProgress = 0
         levels = Array(repeating: 0, count: Self.barCount)
         needsDisplay = true
     }
@@ -64,6 +99,7 @@ final class WaveformView: NSView {
         // Ease down from peaks between audio buffers while keeping the attack immediate.
         levels.append(max(level, (levels.last ?? 0) * 0.73))
         levels.removeFirst()
+        if isLocked { lockProgress += (1 - lockProgress) * 0.3 }
         needsDisplay = true
     }
 
@@ -76,17 +112,43 @@ final class WaveformView: NSView {
         capsule.lineWidth = 1
         capsule.stroke()
 
-        let barWidth: CGFloat = 3
-        let pitch: CGFloat = 6
+        if let message {
+            let text = message as NSString
+            let size = text.size(withAttributes: Self.messageStyle)
+            text.draw(at: NSPoint(x: bounds.midX - size.width / 2, y: bounds.midY - size.height / 2),
+                      withAttributes: Self.messageStyle)
+            return
+        }
+
+        if lockProgress > 0 { drawLock() }
+
+        let barWidth: CGFloat = 2.5
+        let pitch: CGFloat = 5
         let middle = CGFloat(levels.count - 1) / 2
         for (index, level) in levels.enumerated() {
             let distance = CGFloat(index) - middle
             let envelope = 1 - abs(distance) / (middle + 1) * 0.73
-            let height = 3 + 22 * level * envelope
-            let bar = NSRect(x: bounds.midX + distance * pitch - barWidth / 2,
+            let height = 2.5 + 18 * level * envelope
+            let bar = NSRect(x: bounds.midX + 10 * lockProgress + distance * pitch - barWidth / 2,
                              y: bounds.midY - height / 2, width: barWidth, height: height)
             NSColor(white: 1, alpha: 0.64 + 0.36 * envelope).setFill()
             NSBezierPath(roundedRect: bar, xRadius: barWidth / 2, yRadius: barWidth / 2).fill()
         }
     }
+
+    private func drawLock() {
+        let size = 0.8 + 0.2 * lockProgress
+        let x = 17 - (1 - lockProgress) * 2
+        let y = bounds.midY
+        let shackle = NSBezierPath(roundedRect: NSRect(x: x - 3.1 * size, y: y - 1 * size,
+                                                       width: 6.2 * size, height: 7.4 * size),
+                                  xRadius: 3 * size, yRadius: 3 * size)
+        NSColor(white: 1, alpha: lockProgress).set()
+        shackle.lineWidth = 1.4
+        shackle.stroke()
+        NSBezierPath(roundedRect: NSRect(x: x - 4.5 * size, y: y - 5.3 * size,
+                                        width: 9 * size, height: 7 * size),
+                     xRadius: 2 * size, yRadius: 2 * size).fill()
+    }
+
 }

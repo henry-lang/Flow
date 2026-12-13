@@ -3,7 +3,6 @@ import os
 
 struct AudioClip: Sendable {
     static let whisperRate = 16_000.0
-    static let maximumSeconds = 90
 
     var samples: [Float]
     let sampleRate: Double
@@ -11,14 +10,13 @@ struct AudioClip: Sendable {
     func whisperSamples() throws -> [Float] {
         guard !samples.isEmpty else { return [] }
         guard sampleRate != Self.whisperRate else { return samples }
-        guard let source = AVAudioFormat(standardFormatWithSampleRate: sampleRate, channels: 1),
+        let wantedFrames = ceil(Double(samples.count) * Self.whisperRate / sampleRate) + 256
+        guard let outputCapacity = AVAudioFrameCount(exactly: wantedFrames), outputCapacity > 256,
+              let source = AVAudioFormat(standardFormatWithSampleRate: sampleRate, channels: 1),
               let destination = AVAudioFormat(standardFormatWithSampleRate: Self.whisperRate, channels: 1),
               let converter = AVAudioConverter(from: source, to: destination),
               let input = AVAudioPCMBuffer(pcmFormat: source, frameCapacity: 8_192),
-              let output = AVAudioPCMBuffer(
-                pcmFormat: destination,
-                frameCapacity: AVAudioFrameCount(ceil(Double(samples.count) * Self.whisperRate / sampleRate)) + 256
-              ) else { throw AudioError.conversion }
+              let output = AVAudioPCMBuffer(pcmFormat: destination, frameCapacity: outputCapacity) else { throw AudioError.conversion }
 
         // A pull may request less than the entire recording. Feed it in frame-sized pieces.
         var offset = 0
@@ -76,14 +74,13 @@ final class Microphone {
         }
 
         sampleRate = format.sampleRate
-        let limit = Int(sampleRate * Double(AudioClip.maximumSeconds))
         buffer.withLock { $0.removeAll(keepingCapacity: true) }
 
         let tapFrames = AVAudioFrameCount((format.sampleRate * 0.1).rounded(.up))
         input.installTap(onBus: 0, bufferSize: tapFrames, format: format) { @Sendable [buffer, level] audio, _ in
             guard let channels = audio.floatChannelData else { return }
             let rms = buffer.withLockUnchecked { samples -> Float in
-                let count = min(Int(audio.frameLength), limit - samples.count)
+                let count = Int(audio.frameLength)
                 guard count > 0 else { return 0 }
                 let channelCount = Int(audio.format.channelCount)
                 let start = samples.count

@@ -2,14 +2,24 @@ import AppKit
 import Carbon.HIToolbox
 
 struct HoldGesture {
-    enum Action: Equatable { case press, release, cancel }
+    enum Key: Equatable {
+        case function, control
+
+        var flag: NSEvent.ModifierFlags { self == .function ? .function : .control }
+    }
+
+    enum Action: Equatable {
+        case press(Key), release(Key, tapped: Bool), cancel(Key)
+    }
+
+    static let tapDurationNanoseconds: UInt64 = 200_000_000
 
     private static let triggers: NSEvent.ModifierFlags = [.function, .control]
     private static let modifiers: NSEvent.ModifierFlags = [.function, .control, .shift, .option, .command]
-    private var held: NSEvent.ModifierFlags?
+    private var held: (key: Key, since: UInt64)?
     private var interrupted = false
 
-    mutating func flagsChanged(keyCode: UInt16, flags: NSEvent.ModifierFlags) -> Action? {
+    mutating func flagsChanged(keyCode: UInt16, flags: NSEvent.ModifierFlags, timestamp: UInt64) -> Action? {
         let flags = flags.intersection(Self.modifiers)
         if interrupted {
             interrupted = !flags.intersection(Self.triggers).isEmpty
@@ -17,40 +27,43 @@ struct HoldGesture {
         }
 
         if let held {
-            if !flags.contains(held) {
+            if !flags.contains(held.key.flag) {
                 self.held = nil
                 interrupted = !flags.intersection(Self.triggers).isEmpty
-                return flags.isEmpty ? .release : .cancel
+                guard flags.isEmpty else { return .cancel(held.key) }
+                let isTap = held.key == .control && timestamp >= held.since &&
+                    timestamp - held.since < Self.tapDurationNanoseconds
+                return .release(held.key, tapped: isTap)
             }
-            return flags == held ? nil : interrupt()
+            return flags == held.key.flag ? nil : interrupt()
         }
 
-        let trigger: NSEvent.ModifierFlags
+        let key: Key
         switch Int(keyCode) {
-        case kVK_Function: trigger = .function
-        case kVK_Control, kVK_RightControl: trigger = .control
+        case kVK_Function: key = .function
+        case kVK_Control, kVK_RightControl: key = .control
         default: return nil
         }
-        guard flags.contains(trigger) else { return nil }
-        guard flags == trigger else {
+        guard flags.contains(key.flag) else { return nil }
+        guard flags == key.flag else {
             interrupted = true
             return nil
         }
-        held = trigger
-        return .press
+        held = (key, timestamp)
+        return .press(key)
     }
 
     mutating func interrupt() -> Action? {
-        guard held != nil else { return nil }
-        held = nil
+        guard let held else { return nil }
+        self.held = nil
         interrupted = true
-        return .cancel
+        return .cancel(held.key)
     }
 }
 
 @MainActor
 final class Hotkey {
-    static let label = "Hold Fn or Control"
+    static let label = "Hold Fn or Control · Tap Control to lock"
 
     private let action: @MainActor (HoldGesture.Action) -> Void
     private var gesture = HoldGesture()
@@ -111,7 +124,7 @@ final class Hotkey {
         case .flagsChanged:
             let code = UInt16(truncatingIfNeeded: event.getIntegerValueField(.keyboardEventKeycode))
             let flags = NSEvent.ModifierFlags(rawValue: UInt(event.flags.rawValue))
-            change = gesture.flagsChanged(keyCode: code, flags: flags)
+            change = gesture.flagsChanged(keyCode: code, flags: flags, timestamp: event.timestamp)
         case .keyDown:
             change = gesture.interrupt()
         case .tapDisabledByTimeout, .tapDisabledByUserInput:
