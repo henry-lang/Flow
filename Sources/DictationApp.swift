@@ -3,17 +3,17 @@ import AVFoundation
 
 @MainActor
 final class DictationApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
-    private enum Phase: Equatable {
-        case loading, ready, requestingMicrophone, recording, transcribing, unavailable
-    }
+    private enum Phase: Equatable { case loading, ready, recording, transcribing, unavailable }
 
     private let whisper = Whisper()
+    private let pill = RecordingPill()
     private let menu = NSMenu()
     private let status = NSMenuItem(title: "", action: nil, keyEquivalent: "")
-    private let toggle = NSMenuItem(title: "", action: #selector(toggleRecording), keyEquivalent: "")
-    private let copy = NSMenuItem(title: "Copy Last Dictation", action: #selector(copyTranscript), keyEquivalent: "")
-    private let permission = NSMenuItem(
-        title: "Enable Automatic Paste…", action: #selector(requestAccessibility), keyEquivalent: ""
+    private let accessibility = NSMenuItem(
+        title: "Enable Accessibility…", action: #selector(requestAccessibility), keyEquivalent: ""
+    )
+    private let microphonePermission = NSMenuItem(
+        title: "Enable Microphone…", action: #selector(requestMicrophone), keyEquivalent: ""
     )
     private let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
 
@@ -21,33 +21,31 @@ final class DictationApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var detail = "Loading local model…"
     private var hotkey: Hotkey?
     private var microphone: Microphone?
-    private var target: PasteTarget?
-    private var transcript: String?
+    private var target: TextTarget?
+    private var permissionCheck: Task<Void, Never>?
+    private var pendingStart: Task<Void, Never>?
     private var recordingLimit: Task<Void, Never>?
     private var processing: Task<Void, Never>?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         menu.delegate = self
         menu.autoenablesItems = false
-        for row in [toggle, copy, permission] { row.target = self }
+        accessibility.target = self
+        microphonePermission.target = self
         let quit = NSMenuItem(title: "Quit Dictation", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         quit.target = NSApp
-        for row in [status, toggle, copy, permission, .separator(), quit] { menu.addItem(row) }
+        for row in [status, accessibility, microphonePermission, .separator(), quit] { menu.addItem(row) }
         item.menu = menu
 
-        hotkey = Hotkey { [weak self] in self?.toggleRecording() }
         show(.loading, detail)
+        beginPermissionCheck()
         Task {
             do {
                 guard let url = Bundle.main.url(forResource: "ggml-small-q5_1", withExtension: "bin") else {
                     throw TranscriptionError.model
                 }
                 try await whisper.load(from: url)
-                if hotkey == nil {
-                    show(.ready, "Shortcut unavailable. Start from this menu.", warning: true)
-                } else {
-                    show(.ready, "Ready")
-                }
+                showReady()
             } catch {
                 show(.unavailable, error.localizedDescription, warning: true)
             }
@@ -55,37 +53,63 @@ final class DictationApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        permissionCheck?.cancel()
+        pendingStart?.cancel()
         recordingLimit?.cancel()
         processing?.cancel()
         _ = microphone?.stop()
         hotkey?.unregister()
-    }
-
-    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        guard let processing else { return .terminateNow }
-        Task {
-            processing.cancel()
-            await processing.value
-            sender.reply(toApplicationShouldTerminate: true)
-        }
-        return .terminateLater
+        pill.hide()
     }
 
     func menuWillOpen(_ menu: NSMenu) {
+        updateHotkey()
         refreshMenu()
     }
 
     private func refreshMenu() {
-        let recording = phase == .recording
-        let action = recording ? "Stop Dictation" : "Start Dictation"
-        toggle.title = hotkey == nil ? action : "\(action)   \(Hotkey.label)"
-        toggle.isEnabled = phase == .ready || recording
         status.title = detail
         status.isEnabled = false
-        copy.isHidden = transcript == nil
-        copy.isEnabled = phase != .transcribing
-        permission.isHidden = AXIsProcessTrusted()
-        permission.isEnabled = phase == .ready
+        accessibility.isHidden = AXIsProcessTrusted()
+        microphonePermission.isHidden = AVCaptureDevice.authorizationStatus(for: .audio) == .authorized
+    }
+
+    private func updateHotkey() {
+        if AXIsProcessTrusted() {
+            if hotkey == nil { hotkey = Hotkey { [weak self] in self?.handle($0) } }
+        } else if let hotkey {
+            hotkey.unregister()
+            self.hotkey = nil
+            handle(.cancel)
+        }
+    }
+
+    private func beginPermissionCheck() {
+        permissionCheck?.cancel()
+        permissionCheck = Task { [weak self] in
+            // Check for the grant while the user is in System Settings.
+            for _ in 0..<120 {
+                guard !Task.isCancelled, let self else { break }
+                self.updateHotkey()
+                if self.hotkey != nil {
+                    if self.phase == .ready { self.showReady() }
+                    break
+                }
+                try? await Task.sleep(for: .seconds(1))
+            }
+        }
+    }
+
+    private func showReady() {
+        if !AXIsProcessTrusted() {
+            show(.ready, "Enable Accessibility to use Fn or Control.", warning: true)
+        } else if AVCaptureDevice.authorizationStatus(for: .audio) != .authorized {
+            show(.ready, "Enable the microphone to dictate.", warning: true)
+        } else if hotkey == nil {
+            show(.ready, "Could not register Fn or Control.", warning: true)
+        } else {
+            show(.ready, Hotkey.label)
+        }
     }
 
     private func show(_ phase: Phase, _ detail: String, warning: Bool = false) {
@@ -94,11 +118,10 @@ final class DictationApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let symbol: String
         switch phase {
         case .recording: symbol = "record.circle.fill"
-        case .loading, .requestingMicrophone, .transcribing: symbol = "hourglass"
+        case .loading, .transcribing: symbol = "hourglass"
         case .ready, .unavailable: symbol = warning ? "exclamationmark.circle" : "waveform"
         }
-        let shortcut = hotkey == nil ? "" : " · \(Hotkey.label)"
-        let description = "Dictation · \(detail)\(shortcut)"
+        let description = "Dictation · \(detail)"
         let image = NSImage(systemSymbolName: symbol, accessibilityDescription: description)
         image?.isTemplate = true
         item.button?.image = image
@@ -108,32 +131,29 @@ final class DictationApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         refreshMenu()
     }
 
-    @objc private func toggleRecording() {
-        switch phase {
-        case .ready:
-            let target = PasteTarget()
-            switch AVCaptureDevice.authorizationStatus(for: .audio) {
-            case .authorized: startRecording(target: target)
-            case .notDetermined:
-                show(.requestingMicrophone, "Waiting for microphone access…")
-                Task {
-                    let allowed = await AVCaptureDevice.requestAccess(for: .audio)
-                    guard allowed else {
-                        show(.ready, "Microphone access is off. Enable it in System Settings.", warning: true)
-                        return
-                    }
-                    // A system permission prompt can move focus. Start fresh on the next shortcut.
-                    show(.ready, "Microphone enabled. Start dictation when ready.")
-                }
-            default:
-                show(.ready, "Microphone access is off. Enable it in System Settings.", warning: true)
+    private func handle(_ action: HoldGesture.Action) {
+        switch action {
+        case .press:
+            guard phase == .ready, AVCaptureDevice.authorizationStatus(for: .audio) == .authorized else { return }
+            // A short grace period lets ordinary modifier chords pass without turning on the microphone.
+            pendingStart = Task { [weak self] in
+                try? await Task.sleep(for: .milliseconds(125))
+                guard !Task.isCancelled else { return }
+                self?.pendingStart = nil
+                self?.startRecording()
             }
-        case .recording: stopRecording()
-        default: break
+        case .release, .cancel:
+            pendingStart?.cancel()
+            pendingStart = nil
+            if phase == .recording { stopRecording(insert: action == .release) }
         }
     }
 
-    private func startRecording(target: PasteTarget?) {
+    private func startRecording() {
+        guard let target = TextTarget() else {
+            show(.ready, "Focus an editable text field to dictate.", warning: true)
+            return
+        }
         let microphone = Microphone()
         do {
             try microphone.start()
@@ -141,24 +161,34 @@ final class DictationApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
             show(.ready, error.localizedDescription, warning: true)
             return
         }
+
         self.target = target
         self.microphone = microphone
-        show(.recording, "Listening…")
+        show(.recording, "Listening. Release to insert.")
+        pill.show(on: target.screen, microphone: microphone)
         recordingLimit = Task { [weak self] in
             try? await Task.sleep(for: .seconds(AudioClip.maximumSeconds))
-            guard !Task.isCancelled else { return }
-            self?.stopRecording()
+            guard !Task.isCancelled, let self else { return }
+            self.stopRecording(insert: false)
+            self.show(.ready, "Recording reached the 90-second limit.", warning: true)
         }
     }
 
-    private func stopRecording() {
+    private func stopRecording(insert: Bool) {
         guard let microphone else { return }
+        pill.hide()
         recordingLimit?.cancel()
         recordingLimit = nil
-        let target = self.target.flatMap { $0.canPaste() ? $0 : nil }
+        let target = self.target
         self.target = nil
         self.microphone = nil
         let clip = microphone.stop()
+        guard insert else { showReady(); return }
+        guard let target, target.canInsert() else {
+            show(.ready, "The original text field is no longer focused.", warning: true)
+            return
+        }
+
         show(.transcribing, "Transcribing locally…")
         processing = Task {
             defer { processing = nil }
@@ -169,12 +199,10 @@ final class DictationApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     show(.ready, "No speech detected.", warning: true)
                     return
                 }
-                transcript = text
-                let pasted = await target?.paste(text) == true
-                if pasted {
-                    show(.ready, "Pasted")
+                if await target.insert(text) {
+                    showReady()
                 } else {
-                    show(.ready, "Ready to copy from the menu.")
+                    show(.ready, "Could not insert into the original text field.", warning: true)
                 }
             } catch {
                 show(.ready, error.localizedDescription, warning: true)
@@ -182,20 +210,25 @@ final class DictationApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
-    @objc private func copyTranscript() {
-        guard let transcript else { return }
-        let copied = copyLocally(transcript)
-        if phase == .ready {
-            show(.ready, copied ? "Copied" : "Could not copy the transcript.", warning: !copied)
-        }
-    }
-
     @objc private func requestAccessibility() {
         let options = ["AXTrustedCheckOptionPrompt": true] as CFDictionary
-        if AXIsProcessTrustedWithOptions(options) {
-            show(.ready, "Automatic paste enabled.")
-        } else {
+        if !AXIsProcessTrustedWithOptions(options), phase == .ready {
             show(.ready, "Allow Dictation under Accessibility in System Settings.", warning: true)
+        }
+        beginPermissionCheck()
+    }
+
+    @objc private func requestMicrophone() {
+        Task {
+            switch AVCaptureDevice.authorizationStatus(for: .audio) {
+            case .notDetermined: _ = await AVCaptureDevice.requestAccess(for: .audio)
+            case .denied, .restricted:
+                if let settings = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone") {
+                    NSWorkspace.shared.open(settings)
+                }
+            default: break
+            }
+            if phase == .ready { showReady() }
         }
     }
 }

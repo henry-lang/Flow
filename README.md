@@ -1,15 +1,17 @@
 # Dictation
 
-A Swift menu bar app for dictating into the focused app on macOS. It uses one bundled multilingual Whisper model and keeps recordings in memory. macOS blocks network access for the process at startup.
+A Swift menu bar app for dictating into the focused text field on macOS. It uses one bundled multilingual Whisper model and keeps recordings in memory. macOS blocks network access for the process at startup.
 
 ## Use Dictation
 
 1. Open `dist/Dictation.app` and look for the waveform in the menu bar.
-2. Choose **Enable Automatic Paste…** in the menu. Allow Dictation under **System Settings → Privacy & Security → Accessibility**. This permits the app to send Command-V.
-3. Focus a text field and press **Control-Shift-Space**. On the first use, allow microphone access and press the shortcut again to record.
-4. Speak, then press **Control-Shift-Space** again to finish. The menu bar icon turns red while recording. Recordings stop automatically at 90 seconds.
+2. Use the app's **Enable Accessibility…** and **Enable Microphone…** menu items to grant the macOS permissions for the shortcut, direct text entry, and recording.
+3. Click an editable text field. Hold **Fn** or either **Control** key until a black pill with a white waveform appears near the bottom of the screen.
+4. Speak, then release the key. Dictation inserts the result at the cursor or replaces the selection. The clipboard stays untouched.
 
-The menu can also start and stop recording. Use **Copy Last Dictation** if the original field lost focus, the app could not paste automatically, or you prefer to paste manually. The last result is held in memory until the next successful dictation or until you quit. Paste uses the Mac's local clipboard and restores its previous contents if you haven't copied something else in the meantime. macOS may ask for clipboard access so Dictation can make that temporary backup.
+Using the held key in another shortcut cancels dictation and lets that shortcut work normally. Text is only sent to the original field if it is still focused. Dictation cancels a recording if it reaches 90 seconds.
+
+If pressing Fn also opens a macOS feature such as the Emoji picker, choose **Do Nothing** for the Fn/Globe action in **System Settings → Keyboard**.
 
 ## Build
 
@@ -24,6 +26,6 @@ open dist/Dictation.app
 
 The first two commands fetch the pinned engine source and roughly 190 MB of model weights. Keep those inputs to rebuild offline. The ad hoc signed local bundle already includes its model and can be copied to another compatible Mac without fetching anything on launch.
 
-Run `./scripts/build --test` to check that macOS denies a connection, test real speech transcription and working silence detection, and check clipboard recovery on an isolated test clipboard.
+Run `./scripts/build --test` to check network denial, on-device speech transcription, hold and release behavior, and direct Unicode entry into a test text view.
 
 The fork retains the original MIT license in `LICENSE`. The bundled engine and model have their own MIT license notices inside the app.

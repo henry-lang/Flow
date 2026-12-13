@@ -61,7 +61,10 @@ enum AudioError: LocalizedError {
 final class Microphone {
     private let engine = AVAudioEngine()
     private let buffer = OSAllocatedUnfairLock(initialState: [Float]())
+    private let level = OSAllocatedUnfairLock(initialState: Float(0))
     private var sampleRate = 0.0
+
+    var inputRMS: Float { level.withLock { $0 } }
     private var isRecording = false
 
     func start() throws {
@@ -76,11 +79,14 @@ final class Microphone {
         let limit = Int(sampleRate * Double(AudioClip.maximumSeconds))
         buffer.withLock { $0.removeAll(keepingCapacity: true) }
 
-        input.installTap(onBus: 0, bufferSize: 1024, format: format) { @Sendable [buffer] audio, _ in
+        let tapFrames = AVAudioFrameCount((format.sampleRate * 0.1).rounded(.up))
+        input.installTap(onBus: 0, bufferSize: tapFrames, format: format) { @Sendable [buffer, level] audio, _ in
             guard let channels = audio.floatChannelData else { return }
-            buffer.withLockUnchecked { samples in
+            let rms = buffer.withLockUnchecked { samples -> Float in
                 let count = min(Int(audio.frameLength), limit - samples.count)
+                guard count > 0 else { return 0 }
                 let channelCount = Int(audio.format.channelCount)
+                let start = samples.count
                 if channelCount == 1 {
                     samples.append(contentsOf: UnsafeBufferPointer(start: channels[0], count: count))
                 } else {
@@ -89,7 +95,10 @@ final class Microphone {
                         samples.append(sum / Float(channelCount))
                     }
                 }
+                let energy = samples[start...].reduce(Float(0)) { $0 + $1 * $1 }
+                return sqrt(energy / Float(count))
             }
+            level.withLock { $0 = rms }
         }
 
         do {

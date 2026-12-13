@@ -32,7 +32,7 @@ compile() {
 }
 
 if [[ ${1:-} == --test ]]; then
-    compile Sources/Audio.swift Sources/LocalOnly.swift Sources/Paste.swift Sources/Whisper.swift \
+    compile Sources/Audio.swift Sources/LocalOnly.swift Sources/Hotkey.swift Sources/TextInsertion.swift Sources/Whisper.swift \
         Tests/Smoke.swift -o .build/DictationSmoke
     exec .build/DictationSmoke "$model" "$vendor/samples/jfk.wav"
 fi

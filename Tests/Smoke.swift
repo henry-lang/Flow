@@ -1,5 +1,6 @@
 import AppKit
 import AVFoundation
+import Carbon.HIToolbox
 import Darwin
 
 private struct Failure: Error {
@@ -38,7 +39,8 @@ struct Smoke {
         try check(transcript.lowercased().contains("what your country can do for you"), "Unexpected transcript: \(transcript)")
         print("On-device transcript verified: \(transcript)")
 
-        try await checkClipboard()
+        try checkHoldGestures()
+        try checkDirectTyping()
     }
 
     private static func checkNetworkDenial() throws {
@@ -62,31 +64,48 @@ struct Smoke {
         print("Network access denied by macOS.")
     }
 
+    private static func checkHoldGestures() throws {
+        var gesture = HoldGesture()
+        let function = UInt16(kVK_Function)
+        let control = UInt16(kVK_Control)
+        let rightControl = UInt16(kVK_RightControl)
+
+        try check(gesture.flagsChanged(keyCode: function, flags: .function) == .press, "Fn did not start.")
+        try check(gesture.flagsChanged(keyCode: function, flags: []) == .release, "Fn did not finish.")
+        try check(gesture.flagsChanged(keyCode: control, flags: .control) == .press, "Control did not start.")
+        try check(gesture.interrupt() == .cancel, "A Control chord did not cancel.")
+        try check(gesture.flagsChanged(keyCode: control, flags: []) == nil, "A Control chord inserted.")
+        try check(gesture.flagsChanged(keyCode: rightControl, flags: .control) == .press, "Right Control did not start.")
+        try check(gesture.flagsChanged(keyCode: rightControl, flags: []) == .release, "Right Control did not finish.")
+        try check(gesture.flagsChanged(keyCode: function, flags: [.function, .shift]) == nil, "A modified Fn started.")
+        try check(gesture.flagsChanged(keyCode: function, flags: .shift) == nil, "A modified Fn inserted.")
+        try check(gesture.flagsChanged(keyCode: function, flags: .function) == .press, "Fn did not start on a second hold.")
+        try check(gesture.flagsChanged(keyCode: control, flags: [.function, .control]) == .cancel, "Two modifiers did not cancel.")
+        try check(gesture.flagsChanged(keyCode: function, flags: .control) == nil, "Partial release began a recording.")
+        try check(gesture.flagsChanged(keyCode: control, flags: []) == nil, "Release after a chord inserted.")
+        print("Fn and Control hold, release, and shortcut cancellation verified.")
+    }
+
     @MainActor
-    private static func checkClipboard() async throws {
-        let clipboard = NSPasteboard.withUniqueName()
-        defer { clipboard.releaseGlobally() }
+    private static func checkDirectTyping() throws {
+        _ = NSApplication.shared
+        let text = "Local dictation 👋 expands beyond one chunk."
+        let chunks = TextTarget.typingChunks(for: text)
+        try check(chunks.count > 1 && chunks.allSatisfy { !$0.isEmpty && $0.count <= 20 }, "Invalid Unicode event size.")
+        try check(TextTarget.typingChunks(for: "One\r\nTwo\tThree").flatMap { $0 } == Array("One Two Three".utf16),
+                  "A keyboard event could submit a form or move focus.")
 
-        let richType = NSPasteboard.PasteboardType("local.offlinedictation.test")
-        let original = NSPasteboardItem()
-        original.setString("Previous copy", forType: .string)
-        original.setData(Data([1, 2, 3]), forType: richType)
-        clipboard.writeObjects([original])
-
-        let paste = PasteSession(text: "Local transcript", pasteboard: clipboard)
-        try check(paste != nil, "Could not stage the paste.")
-        try check(clipboard.string(forType: .string) == "Local transcript", "The transcript is unavailable.")
-        let didRead = await paste?.finish()
-        try check(didRead == true, "Paste read was missed.")
-        try check(clipboard.string(forType: .string) == "Previous copy", "The previous text was lost.")
-        try check(clipboard.data(forType: richType) == Data([1, 2, 3]), "The previous clipboard format was lost.")
-
-        let secondPaste = PasteSession(text: "Second transcript", pasteboard: clipboard)
-        try check(secondPaste != nil, "Could not stage a second paste.")
-        clipboard.clearContents()
-        clipboard.setString("New copy", forType: .string)
-        _ = await secondPaste?.finish()
-        try check(clipboard.string(forType: .string) == "New copy", "A newer copy was overwritten.")
-        print("Clipboard restoration verified.")
+        let field = NSTextView(frame: NSRect(x: 0, y: 0, width: 400, height: 60))
+        field.string = "Before Replace after"
+        field.setSelectedRange(NSRange(location: 7, length: 7))
+        for chunk in chunks {
+            guard let event = TextTarget.unicodeEvents(for: chunk)?.first,
+                  let keyDown = NSEvent(cgEvent: event) else {
+                throw Failure(reason: "Could not create a Unicode key event.")
+            }
+            field.keyDown(with: keyDown)
+        }
+        try check(field.string == "Before " + text + " after", "Unicode entry did not replace only the selection.")
+        print("Clipboard-free Unicode entry verified in an isolated macOS text view.")
     }
 }
