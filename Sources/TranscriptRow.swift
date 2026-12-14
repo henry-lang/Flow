@@ -2,6 +2,9 @@ import SwiftUI
 
 struct TranscriptRow: View {
     let entry: LibraryEntry
+    let isSelected: Bool
+    let canDelete: Bool
+    let delete: () -> Void
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var hovering = false
@@ -10,7 +13,8 @@ struct TranscriptRow: View {
     @State private var reset: Task<Void, Never>?
 
     private var canCopy: Bool { entry.kind == .transcript && !entry.excerpt.isEmpty }
-    private var showsAction: Bool { canCopy && (hovering || copied) }
+    private var showsCopy: Bool { canCopy && (hovering || copied) }
+    private var deleteTitle: String { entry.kind == .meeting ? "Delete Meeting" : "Delete Transcript" }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
@@ -27,17 +31,32 @@ struct TranscriptRow: View {
                     .lineLimit(1)
             }
         }
-        .padding(.trailing, showsAction ? 41 : 0)
+        .padding(.trailing, (showsCopy ? 41 : 0) + (isSelected ? 33 : 0))
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(.vertical, 5)
         .contentShape(Rectangle())
         .overlay(alignment: .trailing) {
-            if canCopy {
-                copyAction
-                    .opacity(showsAction ? 1 : 0)
-                    .offset(x: showsAction || reduceMotion ? 0 : 4)
-                    .allowsHitTesting(showsAction)
-                    .accessibilityHidden(!showsAction)
+            HStack(spacing: 5) {
+                if canCopy {
+                    copyAction
+                        .opacity(showsCopy ? 1 : 0)
+                        .offset(x: showsCopy || reduceMotion ? 0 : 4)
+                        .allowsHitTesting(showsCopy)
+                        .accessibilityHidden(!showsCopy)
+                }
+                if isSelected {
+                    Button(role: .destructive, action: delete) {
+                        Label(deleteTitle, systemImage: "trash")
+                            .labelStyle(.iconOnly)
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(.secondary)
+                            .frame(width: 28, height: 28)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(!canDelete)
+                    .help(deleteTitle)
+                }
             }
         }
         .onHover { inside in
@@ -45,6 +64,8 @@ struct TranscriptRow: View {
         }
         .contextMenu {
             if canCopy { Button("Copy Transcript", systemImage: "doc.on.doc", action: copy) }
+            Button(deleteTitle, systemImage: "trash", role: .destructive, action: delete)
+                .disabled(!canDelete)
         }
         .onDisappear { reset?.cancel() }
     }

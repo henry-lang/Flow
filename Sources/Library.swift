@@ -89,6 +89,27 @@ final class TranscriptLibrary {
         }
     }
 
+    func delete(_ entry: LibraryEntry) throws {
+        let fileManager = FileManager.default
+        let audio = audioURL(for: entry.id)
+        let metadata = metadataURL(for: entry.id)
+        var trashedAudio: NSURL?
+        if entry.kind == .meeting, fileManager.fileExists(atPath: audio.path) {
+            try fileManager.trashItem(at: audio, resultingItemURL: &trashedAudio)
+        }
+        do {
+            if fileManager.fileExists(atPath: metadata.path) {
+                try fileManager.trashItem(at: metadata, resultingItemURL: nil)
+            }
+        } catch {
+            if let trashedAudio {
+                try fileManager.moveItem(at: trashedAudio as URL, to: audio)
+            }
+            throw error
+        }
+        entries.removeAll { $0.id == entry.id }
+    }
+
     func audioURL(for id: UUID) -> URL {
         directory.appending(path: id.uuidString).appendingPathExtension("caf")
     }

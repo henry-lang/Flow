@@ -32,6 +32,11 @@ final class Meetings {
         self.whisper = whisper
     }
 
+    func isWorking(on id: UUID) -> Bool {
+        if case let .analyzing(entryID, _) = state { return entryID == id }
+        return activeEntry?.id == id
+    }
+
     func start() async {
         guard state == .idle else { return }
         errorMessage = nil
@@ -70,12 +75,13 @@ final class Meetings {
     func stop() async {
         guard state == .recording, var entry = activeEntry else { return }
         state = .saving
-        activeEntry = nil
         do {
             entry.duration = try await recorder.stop()
+            activeEntry = nil
             try library.save(entry)
             await analyze(entry)
         } catch {
+            activeEntry = nil
             state = .idle
             errorMessage = error.localizedDescription
         }
@@ -84,18 +90,21 @@ final class Meetings {
     func finishBeforeQuit() async {
         guard state == .recording, var entry = activeEntry else { return }
         state = .saving
-        activeEntry = nil
+        defer {
+            activeEntry = nil
+            state = .idle
+        }
         do {
             entry.duration = try await recorder.stop()
             try library.save(entry)
         } catch {
             errorMessage = error.localizedDescription
         }
-        state = .idle
     }
 
     func retry(_ entry: LibraryEntry) async {
-        guard state == .idle, entry.kind == .meeting else { return }
+        guard state == .idle, entry.kind == .meeting,
+              library.entries.contains(where: { $0.id == entry.id }) else { return }
         await analyze(entry)
     }
 

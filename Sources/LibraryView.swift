@@ -34,6 +34,7 @@ struct LibraryView: View {
     @AppStorage(DictationCleanup.preference) private var cleanUp = true
     @State private var pane: LibraryPane? = .transcripts
     @State private var selection: UUID?
+    @State private var deleteError: String?
 
     private var section: LibraryPane { pane ?? .transcripts }
     private var listed: [LibraryEntry] {
@@ -96,14 +97,17 @@ struct LibraryView: View {
             if selection.map(ids.contains) != true { selection = ids.first }
         }
         .safeAreaInset(edge: .bottom, spacing: 0) {
-            if let message = meetings.errorMessage ?? library.loadError {
+            if let message = deleteError ?? meetings.errorMessage ?? library.loadError {
                 HStack(spacing: 10) {
                     Image(systemName: "exclamationmark.circle")
                         .foregroundStyle(.orange)
                     Text(message).font(.callout)
                     Spacer()
-                    if meetings.errorMessage != nil {
-                        Button("Dismiss") { meetings.errorMessage = nil }.buttonStyle(.borderless)
+                    if deleteError != nil || meetings.errorMessage != nil {
+                        Button("Dismiss") {
+                            if deleteError != nil { deleteError = nil } else { meetings.errorMessage = nil }
+                        }
+                        .buttonStyle(.borderless)
                     }
                 }
                 .padding(12)
@@ -124,8 +128,11 @@ struct LibraryView: View {
             }
             List(selection: $selection) {
                 ForEach(listed) { entry in
-                    TranscriptRow(entry: entry)
-                        .tag(entry.id)
+                    TranscriptRow(entry: entry, isSelected: selection == entry.id,
+                                  canDelete: !meetings.isWorking(on: entry.id)) {
+                        delete(entry)
+                    }
+                    .tag(entry.id)
                 }
             }
             .listStyle(.inset)
@@ -137,6 +144,17 @@ struct LibraryView: View {
                         .foregroundStyle(.secondary)
                 }
             }
+        }
+    }
+
+    private func delete(_ entry: LibraryEntry) {
+        guard !meetings.isWorking(on: entry.id) else { return }
+        do {
+            try library.delete(entry)
+            deleteError = nil
+        } catch {
+            let item = entry.kind == .meeting ? "meeting" : "transcript"
+            deleteError = "The \(item) could not be moved to the Trash. \(error.localizedDescription)"
         }
     }
 
@@ -264,7 +282,7 @@ private struct EntryDetail: View {
 
     @ViewBuilder
     private var meetingControls: some View {
-        if meetings.activeEntry?.id == entry.id {
+        if meetings.state == .recording, meetings.activeEntry?.id == entry.id {
             TimelineView(.periodic(from: entry.createdAt, by: 1)) { time in
                 Label(clockText(time.date.timeIntervalSince(entry.createdAt)), systemImage: "record.circle.fill")
                     .font(.callout.monospacedDigit())
