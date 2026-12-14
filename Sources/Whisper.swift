@@ -24,7 +24,7 @@ enum TranscriptionError: LocalizedError {
 
     var errorDescription: String? {
         switch self {
-        case .model: "Could not load the bundled transcription model."
+        case .model: "Could not load the transcription model."
         case .decode: "Could not transcribe this recording."
         }
     }
@@ -47,14 +47,17 @@ actor Whisper {
     }
 
     private var model: Model?
+    private var modelURL: URL?
 
-    func load(from url: URL) throws {
-        if model != nil { return }
+    func load(from url: URL, verifying expectedModel: SpeechModel? = nil) throws {
+        if modelURL == url { return }
+        if let expectedModel, try !expectedModel.verify(at: url) { throw TranscriptionError.model }
         whisper_log_set({ _, _, _ in }, nil)
         guard let model = Model(url: url, useGPU: true) ?? Model(url: url, useGPU: false) else {
             throw TranscriptionError.model
         }
         self.model = model
+        modelURL = url
     }
 
     func transcribe(_ clip: AudioClip, language: TranscriptionLanguage = .selected) throws -> String {

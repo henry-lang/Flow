@@ -58,7 +58,7 @@ compile() {
 }
 
 if [[ ${1:-} == --test ]]; then
-    compile Sources/Audio.swift Sources/LocalOnly.swift Sources/Hotkey.swift Sources/TextInsertion.swift Sources/Whisper.swift \
+    compile Sources/Audio.swift Sources/LocalOnly.swift Sources/Hotkey.swift Sources/TextInsertion.swift Sources/Whisper.swift Sources/SpeechModel.swift \
         Sources/Library.swift Sources/UsageStats.swift Sources/SpeakerDiarization.swift Sources/MeetingCapture.swift \
         Sources/DictationCleanup.swift Sources/BundledCleanupModel.swift Tests/Smoke.swift -o .build/DictationSmoke
     exec .build/DictationSmoke "$model" "$vendor/samples/jfk.wav" "$meeting" ".build/FlowCleanup" "$cleanup/cleanup.gguf"
@@ -69,7 +69,13 @@ stage=$(mktemp -d dist/.flow.XXXXXX)
 trap 'rm -rf "$stage"' EXIT
 app="$stage/Flow.app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
+installer="$app/Contents/Helpers/FlowModelInstaller.app/Contents"
+mkdir -p "$installer/MacOS"
 compile Sources/*.swift -o "$app/Contents/MacOS/Flow"
+xcrun swiftc -parse-as-library -swift-version 6 -warnings-as-errors -O \
+    -target "$(uname -m)-apple-macosx$minimum" Sources/SpeechModel.swift Sources/ModelInstaller/main.swift \
+    -o "$installer/MacOS/FlowModelInstaller"
+cp Sources/ModelInstaller/Info.plist "$installer/"
 cp Info.plist "$app/Contents/"
 cp Branding/flow-logo.svg Branding/Flow.icns "$app/Contents/Resources/"
 cp "$model" LICENSE MODEL-LICENSE "$app/Contents/Resources/"
@@ -85,6 +91,7 @@ if [[ -z $identity && -f .local/signing-identity ]]; then
     identity=$(<.local/signing-identity)
 fi
 codesign --force --sign "${identity:--}" --timestamp=none "$app/Contents/MacOS/FlowCleanup"
+codesign --force --sign "${identity:--}" --timestamp=none "${installer%/Contents}"
 codesign --force --sign "${identity:--}" --timestamp=none "$app"
 codesign --verify --deep --strict "$app"
 ditto "$app" dist/Flow.app

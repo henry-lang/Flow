@@ -33,7 +33,12 @@ struct Smoke {
         try check(abs(samples.count - converted.count) <= 1, "Resampling changed the audio duration.")
 
         let whisper = Whisper()
-        try await whisper.load(from: URL(fileURLWithPath: arguments[1]))
+        let smallModel = URL(fileURLWithPath: arguments[1])
+        try await whisper.load(from: smallModel, verifying: .small)
+        do {
+            try await whisper.load(from: smallModel.appendingPathExtension("missing"), verifying: .base)
+            throw Failure(reason: "A missing replacement model was accepted.")
+        } catch TranscriptionError.model {}
         let silence = try await whisper.transcribe(AudioClip(samples: Array(repeating: 0, count: 16_000), sampleRate: 16_000))
         try check(silence.isEmpty, "Silence produced a transcript.")
         try check(Whisper.hasAudibleSamples(Array(repeating: 0.04, count: 3_200)),

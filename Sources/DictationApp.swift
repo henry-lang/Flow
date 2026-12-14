@@ -16,6 +16,8 @@ final class DictationApp: NSObject, NSApplicationDelegate, NSMenuDelegate, NSToo
     private let logger = Logger(subsystem: "local.offlinedictation.Dictation", category: "Setup")
     private let dictationLog = Logger(subsystem: "local.offlinedictation.Dictation", category: "Dictation")
     private let whisper = Whisper()
+    private let models = SpeechModels()
+    private let permissions = DictationPermissions()
     private let library = TranscriptLibrary()
     private lazy var meetings = Meetings(library: library, whisper: whisper)
     private lazy var libraryWordmark = Bundle.main.image(forResource: "flow-logo")
@@ -71,22 +73,21 @@ final class DictationApp: NSObject, NSApplicationDelegate, NSMenuDelegate, NSToo
         meetings.onStateChange = { [weak self] in
             guard let self else { return }
             self.updateMenuBarIcon()
+            self.refreshModelAvailability()
         }
 
         show(.loading, detail)
+        models.refresh()
         beginPermissionCheck()
         logger.notice("Startup setup: \(self.setup.rawValue, privacy: .public)")
-        Task {
-            do {
-                guard let url = Bundle.main.url(forResource: "ggml-small-q5_1", withExtension: "bin") else {
-                    throw TranscriptionError.model
-                }
-                try await whisper.load(from: url)
-                showReady()
-            } catch {
-                show(.unavailable, error.localizedDescription, warning: true)
-            }
-        }
+        let preferred = UserDefaults.standard.string(forKey: SpeechModel.preference).flatMap(SpeechModel.init(rawValue:))
+        activateModel(preferred ?? .small, onLaunch: true)
+        if !UserDefaults.standard.bool(forKey: DictationPermissions.finishedOnboarding) { openLibrary() }
+    }
+
+    func applicationDidBecomeActive(_ notification: Notification) {
+        updatePermissions()
+        models.refresh()
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows: Bool) -> Bool {
@@ -119,11 +120,10 @@ final class DictationApp: NSObject, NSApplicationDelegate, NSMenuDelegate, NSToo
 
     private func openLibrary() {
         if libraryWindow == nil {
-            let content = LibraryView(library: library, meetings: meetings,
+            let content = LibraryView(library: library, meetings: meetings, models: models, permissions: permissions,
                 beginMeeting: { [weak self] in self?.beginMeeting() },
-                authorizeAccessibility: { [weak self] in self?.requestAccessibility() },
-                authorizeMicrophone: { [weak self] in self?.requestMicrophone() },
-                authorizeInput: { [weak self] in self?.requestInputMonitoring() },
+                activateModel: { [weak self] in self?.activateModel($0) },
+                authorize: { [weak self] in self?.request($0) },
                 showAudioSettings: { [weak self] in self?.openPrivacySettings("Privacy_ScreenCapture") })
             let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 950, height: 640),
                                   styleMask: [.titled, .closable, .miniaturizable, .resizable],
@@ -181,12 +181,57 @@ final class DictationApp: NSObject, NSApplicationDelegate, NSMenuDelegate, NSToo
     }
 
     private func beginMeeting() {
-        guard phase == .ready || phase == .unavailable else {
-            meetings.errorMessage = "Finish dictation before starting a meeting recording."
-            return
+        Task {
+            guard phase == .ready || phase == .unavailable else {
+                meetings.errorMessage = phase == .loading
+                    ? "Wait for the speech model to finish loading."
+                    : "Finish dictation before starting a meeting recording."
+                return
+            }
+            disarm()
+            await meetings.start()
         }
+    }
+
+    private func refreshModelAvailability() {
+        models.canSwitch = (phase == .ready || phase == .unavailable) && meetings.state == .idle
+    }
+
+    private func activateModel(_ model: SpeechModel, onLaunch: Bool = false) {
+        guard onLaunch || (models.canSwitch && models.active != model) else { return }
         disarm()
-        Task { await meetings.start() }
+        models.loading = model
+        models.message = nil
+        show(.loading, "Loading \(model.name)…")
+        Task {
+            defer { models.loading = nil }
+            do {
+                try await loadModel(model)
+            } catch {
+                if model != .small, models.installed.contains(model) { models.failedToLoad.insert(model) }
+                if onLaunch, model != .small {
+                    try? await loadModel(.small)
+                }
+                if let active = models.active, active != model {
+                    models.message = "Couldn’t load \(model.name). Flow is using \(active.name)."
+                } else {
+                    models.message = "Couldn’t load \(model.name). Choose a different model or try again."
+                }
+            }
+            if models.active == nil {
+                show(.unavailable, "Choose a speech model in Settings.", warning: true)
+            } else {
+                showReady()
+            }
+        }
+    }
+
+    private func loadModel(_ model: SpeechModel) async throws {
+        guard let url = model.availableURL() else { throw TranscriptionError.model }
+        try await whisper.load(from: url, verifying: model)
+        models.failedToLoad.remove(model)
+        models.active = model
+        UserDefaults.standard.set(model.rawValue, forKey: SpeechModel.preference)
     }
 
     func applicationWillTerminate(_ notification: Notification) {
@@ -213,7 +258,9 @@ final class DictationApp: NSObject, NSApplicationDelegate, NSMenuDelegate, NSToo
 
     private func updatePermissions() {
         let previous = setup
-        if AXIsProcessTrusted() {
+        let accessibilityAllowed = AXIsProcessTrusted()
+        let microphoneAllowed = AVCaptureDevice.authorizationStatus(for: .audio) == .authorized
+        if accessibilityAllowed {
             if hotkey?.isActive != true {
                 removeHotkey()
                 hotkey = Hotkey { [weak self] in self?.handle($0) }
@@ -222,12 +269,18 @@ final class DictationApp: NSObject, NSApplicationDelegate, NSMenuDelegate, NSToo
             if hotkey?.isActive != true {
                 setup = CGPreflightListenEventAccess() ? .listenerUnavailable : .inputMonitoring
             } else {
-                setup = AVCaptureDevice.authorizationStatus(for: .audio) == .authorized ? .ready : .microphone
+                setup = microphoneAllowed ? .ready : .microphone
             }
         } else {
             setup = .accessibility
             removeHotkey()
         }
+        var granted: Set<DictationPermission> = []
+        if microphoneAllowed { granted.insert(.microphone) }
+        if accessibilityAllowed { granted.insert(.accessibility) }
+        if hotkey?.isActive == true || CGPreflightListenEventAccess() { granted.insert(.inputMonitoring) }
+        permissions.granted = granted
+        permissions.needsRelaunch = setup == .listenerUnavailable
 
         if phase == .ready, setup != previous {
             showReady()
@@ -277,6 +330,7 @@ final class DictationApp: NSObject, NSApplicationDelegate, NSMenuDelegate, NSToo
         self.phase = phase
         self.detail = detail
         self.hasWarning = warning
+        refreshModelAvailability()
         updateMenuBarIcon()
         refreshMenu()
     }
@@ -452,6 +506,14 @@ final class DictationApp: NSObject, NSApplicationDelegate, NSMenuDelegate, NSToo
         dictationLog.notice("Dictation result: \(reason, privacy: .public)")
         show(.ready, message, warning: true)
         pill.showStatus(message, dismissAfter: .seconds(2))
+    }
+
+    private func request(_ permission: DictationPermission) {
+        switch permission {
+        case .microphone: requestMicrophone()
+        case .accessibility: requestAccessibility()
+        case .inputMonitoring: requestInputMonitoring()
+        }
     }
 
     @objc private func requestAccessibility() {

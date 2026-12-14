@@ -23,18 +23,22 @@ enum LibraryPane: String, CaseIterable, Identifiable {
 struct LibraryView: View {
     let library: TranscriptLibrary
     let meetings: Meetings
+    let models: SpeechModels
+    let permissions: DictationPermissions
     let beginMeeting: () -> Void
-    let authorizeAccessibility: () -> Void
-    let authorizeMicrophone: () -> Void
-    let authorizeInput: () -> Void
+    let activateModel: (SpeechModel) -> Void
+    let authorize: (DictationPermission) -> Void
     let showAudioSettings: () -> Void
 
+    @AppStorage(DictationPermissions.finishedOnboarding) private var finishedOnboarding = false
     @AppStorage("saveDictations") private var saveDictations = true
     @AppStorage(TranscriptionLanguage.preference) private var language = TranscriptionLanguage.english
     @AppStorage(DictationCleanup.preference) private var cleanUp = true
     @State private var pane: LibraryPane? = .transcripts
     @State private var selection: UUID?
     @State private var deleteError: String?
+    @State private var showSetup = false
+    @State private var tour: FlowTourStep?
 
     private var section: LibraryPane { pane ?? .transcripts }
     private var listed: [LibraryEntry] {
@@ -49,6 +53,8 @@ struct LibraryView: View {
         HStack(spacing: 0) {
             List(LibraryPane.allCases, selection: $pane) { item in
                 Label(item.rawValue, systemImage: item.symbol)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .anchorPreference(key: TourTargets.self, value: .bounds) { [item: $0] }
                     .tag(item)
             }
             .listStyle(.sidebar)
@@ -114,6 +120,39 @@ struct LibraryView: View {
                 .background(.bar)
             }
         }
+        .disabled(tour != nil)
+        .accessibilityHidden(tour != nil)
+        .overlayPreferenceValue(TourTargets.self) { targets in
+            if let tour {
+                GeometryReader { geometry in
+                    let target = targets[tour.pane].map { geometry[$0] } ?? .zero
+                    FlowTourView(step: tour, target: target, advance: {
+                        if let next = tour.next {
+                            self.tour = next
+                            pane = next.pane
+                        } else {
+                            finishTour()
+                        }
+                    }, skip: finishTour)
+                }
+            }
+        }
+        .onAppear {
+            if !finishedOnboarding { showSetup = true }
+        }
+        .sheet(isPresented: $showSetup) {
+            OnboardingView(permissions: permissions, authorize: authorize) {
+                showSetup = false
+                pane = .transcripts
+                tour = .dictation
+            }
+            .interactiveDismissDisabled()
+        }
+    }
+
+    private func finishTour() {
+        tour = nil
+        finishedOnboarding = true
     }
 
     private var entryList: some View {
@@ -161,7 +200,7 @@ struct LibraryView: View {
     @ViewBuilder
     private var detail: some View {
         if let entry = listed.first(where: { $0.id == selection }) {
-            EntryDetail(entry: entry, meetings: meetings, audioURL: library.audioURL(for: entry.id))
+            EntryDetail(entry: entry, meetings: meetings, models: models, audioURL: library.audioURL(for: entry.id))
                 .id(entry.id)
         } else {
             ContentUnavailableView(section == .meetings ? "No meeting selected" : "No transcript selected",
@@ -179,7 +218,7 @@ struct LibraryView: View {
                 }
             } else {
                 Button(action: beginMeeting) { Label("Record Meeting", systemImage: "record.circle") }
-                    .disabled(meetings.state != .idle)
+                    .disabled(meetings.state != .idle || models.loading != nil)
             }
         }
     }
@@ -196,6 +235,21 @@ struct LibraryView: View {
                     .disabled(language != .english)
                     .help("Removes fillers and accidental repeats without changing your wording.")
             }
+            Section("Speech Models") {
+                ForEach(SpeechModel.allCases) { model in
+                    LabeledContent {
+                        modelControl(model)
+                    } label: {
+                        Text(model.name)
+                        Text("\(model.summary) · \(ByteCountFormatter.string(fromByteCount: model.byteCount, countStyle: .file))")
+                    }
+                }
+                if let message = models.message {
+                    Label(message, systemImage: "exclamationmark.circle")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                }
+            }
             Section("Library") {
                 Toggle("Save dictated transcripts", isOn: $saveDictations)
                     .help("When off, Stats keeps only daily dictation and word counts on this Mac.")
@@ -204,10 +258,18 @@ struct LibraryView: View {
                 }
             }
             Section("Permissions") {
-                Button("Accessibility", action: authorizeAccessibility)
-                Button("Microphone", action: authorizeMicrophone)
-                Button("Input Monitoring", action: authorizeInput)
+                ForEach(DictationPermission.allCases) { permission in
+                    LabeledContent(permission.name) {
+                        if permissions.granted.contains(permission) {
+                            Label("Enabled", systemImage: "checkmark.circle.fill").foregroundStyle(.secondary)
+                        } else {
+                            Button("Enable…") { authorize(permission) }
+                                .accessibilityLabel("Enable \(permission.name)")
+                        }
+                    }
+                }
                 Button("System Audio Recording", action: showAudioSettings)
+                Button("Run Setup Again…") { showSetup = true }
             }
             Section("Keyboard") {
                 LabeledContent("Hold to dictate", value: "Fn or Control")
@@ -220,12 +282,36 @@ struct LibraryView: View {
         }
         .formStyle(.grouped)
     }
+
+    @ViewBuilder
+    private func modelControl(_ model: SpeechModel) -> some View {
+        if models.downloading == model || models.loading == model {
+            HStack(spacing: 7) {
+                ProgressView().controlSize(.small)
+                Text(models.downloading == model ? "Downloading…" : "Loading…")
+                    .foregroundStyle(.secondary)
+            }
+        } else if models.active == model {
+            Label("In Use", systemImage: "checkmark.circle.fill").foregroundStyle(.secondary)
+        } else if models.installed.contains(model), !models.failedToLoad.contains(model) {
+            Button("Use Model") { activateModel(model) }
+                .disabled(!models.canSwitch)
+                .accessibilityLabel("Use \(model.name)")
+        } else {
+            Button(models.failedToLoad.contains(model) ? "Download Again" : "Download") {
+                Task { await models.download(model) }
+            }
+                .disabled(models.downloading != nil)
+                .accessibilityLabel("Download \(model.name)")
+        }
+    }
 }
 
 @MainActor
 private struct EntryDetail: View {
     let entry: LibraryEntry
     let meetings: Meetings
+    let models: SpeechModels
     let audioURL: URL
     @State private var player: AVAudioPlayer?
     @State private var isPlaying = false
@@ -317,8 +403,13 @@ private struct EntryDetail: View {
                 .id(isPlaying)
             }
             if !entry.analyzed {
-                Button("Transcribe Recording") { Task { await meetings.retry(entry) } }
-                    .disabled(meetings.state != .idle)
+                Button("Transcribe Recording") {
+                    Task {
+                        guard models.loading == nil else { return }
+                        await meetings.retry(entry)
+                    }
+                }
+                .disabled(meetings.state != .idle || models.loading != nil)
             }
         }
     }
