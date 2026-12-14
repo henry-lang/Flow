@@ -241,7 +241,7 @@ final class DictationApp: NSObject, NSApplicationDelegate, NSMenuDelegate, NSToo
         hotkey.unregister()
         self.hotkey = nil
         disarm()
-        if phase == .recording { stopRecording(insert: false) }
+        if phase == .recording { stopRecording(transcribe: false) }
     }
 
     private func beginPermissionCheck() {
@@ -305,7 +305,7 @@ final class DictationApp: NSObject, NSApplicationDelegate, NSMenuDelegate, NSToo
 
     private func handle(_ action: HoldGesture.Action) {
         if isLocked {
-            if action == .release(.control, tapped: true) { stopRecording(insert: true) }
+            if action == .release(.control, tapped: true) { stopRecording(transcribe: true) }
             return
         }
 
@@ -330,12 +330,15 @@ final class DictationApp: NSObject, NSApplicationDelegate, NSMenuDelegate, NSToo
                     startRecording(locked: true)
                 }
             } else if phase == .recording {
-                stopRecording(insert: true)
+                stopRecording(transcribe: true)
             }
+        case .otherInput(let key):
+            // Shortcuts can disarm a pending start, but an active hold still ends on release.
+            if phase != .recording, armedKey == key { disarm() }
         case .cancel(let key):
             guard armedKey == key else { return }
             disarm()
-            if phase == .recording { stopRecording(insert: false) }
+            if phase == .recording { stopRecording(transcribe: false) }
         }
     }
 
@@ -369,7 +372,7 @@ final class DictationApp: NSObject, NSApplicationDelegate, NSMenuDelegate, NSToo
 
         self.target = target
         self.microphone = microphone
-        show(.recording, "Listening. Release to insert.")
+        show(.recording, "Listening. Release to finish.")
         pill.show(on: target.screen, microphone: microphone)
         if locked {
             lockRecording()
@@ -379,12 +382,12 @@ final class DictationApp: NSObject, NSApplicationDelegate, NSMenuDelegate, NSToo
         recordingLimit = Task { [weak self] in
             try? await Task.sleep(for: .seconds(90))
             guard !Task.isCancelled, let self else { return }
-            self.stopRecording(insert: false)
+            self.stopRecording(transcribe: false)
             self.showFailure("Recording reached the 90-second limit", reason: "recordingLimit")
         }
     }
 
-    private func stopRecording(insert: Bool) {
+    private func stopRecording(transcribe: Bool) {
         guard let microphone else { return }
         isLocked = false
         disarm()
@@ -394,17 +397,12 @@ final class DictationApp: NSObject, NSApplicationDelegate, NSMenuDelegate, NSToo
         self.target = nil
         self.microphone = nil
         let clip = microphone.stop()
-        guard insert else {
+        guard transcribe else {
             pill.hide()
-            dictationLog.notice("Dictation canceled by another input.")
+            dictationLog.notice("Dictation canceled.")
             showReady()
             return
         }
-        guard let target, target.canFinishRecording() else {
-            showFailure("Original text field lost focus", reason: "targetChangedAtRelease")
-            return
-        }
-
         show(.transcribing, "Transcribing locally…")
         pill.showLoading()
         processing = Task {
@@ -427,14 +425,21 @@ final class DictationApp: NSObject, NSApplicationDelegate, NSMenuDelegate, NSToo
                 } catch {
                     dictationLog.error("Could not save the local dictation history: \(error.localizedDescription)")
                 }
-                await pill.fadeBeforeInsertion()
+                let result = await target?.insert(text) ?? .focusChanged
                 guard !Task.isCancelled else { return }
-                let result = await target.insert(text)
-                if let message = result.message {
+                if result == .focusChanged {
+                    guard TranscriptClipboard.copy(text) else {
+                        showFailure("Could not copy to clipboard", reason: "clipboardError")
+                        return
+                    }
+                    dictationLog.notice("Dictation copied to clipboard after focus changed.")
+                    pill.showStatus("Copied to clipboard", dismissAfter: .seconds(2))
+                    showReady()
+                } else if let message = result.message {
                     showFailure(message, reason: result.rawValue)
                 } else {
                     dictationLog.notice("Dictation result: \(result.rawValue, privacy: .public)")
-                    pill.hide()
+                    await pill.fadeOut()
                     showReady()
                 }
             } catch {

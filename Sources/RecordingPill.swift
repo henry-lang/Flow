@@ -63,7 +63,7 @@ final class RecordingPill {
         }
     }
 
-    func fadeBeforeInsertion() async {
+    func fadeOut() async {
         guard let loadingStarted, panel.isVisible else { hide(); return }
         let reducedMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
         let remaining = morphDuration - (ProcessInfo.processInfo.systemUptime - loadingStarted)

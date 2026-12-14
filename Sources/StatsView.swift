@@ -191,9 +191,10 @@ private struct ActivityCalendar: View {
 
     private func dayCell(_ day: UsageStats.Day) -> some View {
         let date = day.date.formatted(.dateTime.weekday(.wide).month(.wide).day().year())
+        let words = day.dictations.words == 1 ? "1 word" : "\(day.dictations.words.formatted()) words"
         let dictations = day.dictations.count == 1 ? "1 dictation" : "\(day.dictations.count.formatted()) dictations"
         let meetings = day.meetings == 1 ? "1 meeting" : "\(day.meetings.formatted()) meetings"
-        let description = "\(date) · \(day.sessions == 0 ? "No activity" : "\(dictations), \(meetings)")"
+        let description = "\(date) · \(words) dictated · \(day.sessions == 0 ? "No activity" : "\(dictations), \(meetings)")"
         return RoundedRectangle(cornerRadius: 2)
             .fill(shade(for: day.sessions))
             .frame(width: cell, height: cell)

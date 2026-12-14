@@ -62,18 +62,13 @@ struct TextTarget {
         return NSScreen.screens.first { $0.frame.contains(location) } ?? NSScreen.main
     }
 
-    // Some editors temporarily omit the focused node while they rebuild their AX tree.
-    // Only accept an unavailable lookup at release; recheck before any edit.
-    func canFinishRecording() -> Bool {
-        focusState() != .changed
-    }
-
     func insert(_ text: String) async -> Result {
         guard await waitForFocus() else { return .focusChanged }
 
         let plainKeyboard = Self.canTypeUsingCurrentInputSource
+        let hasLineBreaks = text.contains("\n")
         let before = editorPosition()
-        if !prefersTyping || !plainKeyboard {
+        if !prefersTyping || !plainKeyboard || hasLineBreaks {
             var settable = DarwinBoolean(false)
             let attribute = kAXSelectedTextAttribute as CFString
             if AXUIElementIsAttributeSettable(element, attribute, &settable) == .success, settable.boolValue {
@@ -86,7 +81,7 @@ struct TextTarget {
         }
 
         guard plainKeyboard else { return .inputSource }
-        let chunks = Self.typingChunks(for: text)
+        let chunks = Self.typingChunks(for: text, preservingLineBreaks: hasLineBreaks)
         guard !chunks.isEmpty else { return .unavailable }
         for (index, chunk) in chunks.enumerated() {
             guard !Task.isCancelled, await waitForFocus() else { return .focusChanged }
@@ -166,9 +161,8 @@ struct TextTarget {
         return [down, up]
     }
 
-    static func typingChunks(for text: String) -> [[UniChar]] {
-        // Quartz stores up to 20 UTF-16 code units. Line breaks and controls
-        // must stay out of synthetic typing so they can't submit a form.
+    static func typingChunks(for text: String, preservingLineBreaks: Bool = false) -> [[UniChar]] {
+        // Quartz stores up to 20 UTF-16 code units.
         var chunks: [[[UniChar]]] = []
         var current: [[UniChar]] = []
         var length = 0
@@ -185,6 +179,13 @@ struct TextTarget {
         }
 
         for character in text {
+            // Keep a line feed behind printable text in the same event so it is inserted as text.
+            if preservingLineBreaks, character == "\n", let previous = current.last, previous.count < maximum {
+                current.removeLast()
+                length -= previous.count
+                append(previous + [10])
+                continue
+            }
             let isControl = character.unicodeScalars.contains { $0.properties.generalCategory == .control }
             let units = character.isNewline || isControl ? [UInt16(32)] : Array(character.utf16)
             if units.count <= maximum {

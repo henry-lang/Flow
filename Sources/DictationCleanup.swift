@@ -20,6 +20,29 @@ struct CleanupPlan: Sendable {
     private static let protectedPattern = try! NSRegularExpression(pattern: #"https?://\S+|\x60+[^\x60\n]+\x60+|“[^”\n]*”|"[^"\n]*"|(?<![\p{L}\p{N}])['‘][^'’\n]+['’](?![\p{L}\p{N}])"#)
     private static let verbatimPattern = try! NSRegularExpression(pattern: #"(?i)\b(?:write down|spell out|verbatim|passphrase|password|passcode|pin number|phone number|credit card number|serial number|as the song goes)\b"#)
     private static let punctuationPattern = try! NSRegularExpression(pattern: #"(?<=\p{L}),{2,}(?=\s|$)|(?<=\p{L})(?<!\.)\.\.(?!\.)(?=\s|$)|,(?=[.!?])"#)
+    private static let emailPattern = try! NSRegularExpression(pattern: #"""
+    (?ix)
+    (?<![\w.%+@-])
+    ([a-z0-9_%+-]+(?:\.[a-z0-9_%+-]+)*?)
+    (\h+at\h+|\h*@\h*|(?-i:At(?=[A-Z])))
+    ([a-z0-9-]+(?:(?:\.|\h+dot\h+)[a-z0-9-]+)*?(?:\.|\h+dot\h+)[a-z]{2,24})
+    (?![\w@-]|\.[a-z0-9]|\h+dot\h+[a-z0-9])
+    """#)
+    private static let emailCue = try! NSRegularExpression(pattern: #"(?i)\b(?:e-?mail|address|inbox|reach|contact|send)\b[^.!?\n]*$"#)
+    private static let spokenDot = try! NSRegularExpression(pattern: #"(?i)[ \t]+dot[ \t]+"#)
+    private static let sentenceStart = try! NSRegularExpression(pattern: #"(?:\A[ \t]*|([.!?])[”"’')\]]*\s+|(?<=\n)[ \t]*(?:[•-][ \t]+)?)[“"‘'(\[]*(\p{Ll}[\p{L}\p{M}]*)"#)
+    private static let abbreviation = try! NSRegularExpression(pattern: #"\b(?:(?i:mr|mrs|ms|dr|prof|sr|jr|st|vs)|[A-Z]|(?:[A-Za-z]\.)+[A-Za-z])\."#)
+    private static let listPattern = try! NSRegularExpression(pattern: #"""
+    (?ix)\b(
+        (?:here\h+(?:are|is)|here['’]s|these\h+are)\b
+        [^,.?!:\n]*\b(?:things|items|steps|tasks|priorities|points|what)\b[^,.?!:\n]*
+        | (?:our\h+|the\h+)?(?:action\h+items|next\h+steps|priorities|to-do\h+list)(?:\h+are)?
+    )([.,:])\h+([^!?\n]+?)([.!?](?=\s|$)|$)\h*
+    """#)
+    private static let sharedListLead = try! NSRegularExpression(pattern: #"(?i)^(we|i|you) need to "#)
+    private static let listComma = try! NSRegularExpression(pattern: #",(?=\s)"#)
+    private static let lastListSeparator = try! NSRegularExpression(pattern: #"(?i)\s+and\s+"#)
+    private static let proseBeforeDomain: Set = ["me", "us", "it", "them", "here", "there", "in", "online"]
 
     private static let clearFillers: Set = ["um", "umm", "ummm", "uh", "uhh", "uhhh", "erm", "ermm"]
     private static let optionalFillers: Set = ["hmm", "mm", "ah", "er"]
@@ -31,14 +54,17 @@ struct CleanupPlan: Sendable {
 
     let text: String
     let edits: [Edit]
+    private let isVerbatim: Bool
 
     init(text: String) {
         self.text = text
-        if !Self.ranges(matching: Self.verbatimPattern, in: text).isEmpty {
+        isVerbatim = !Self.ranges(matching: Self.verbatimPattern, in: text).isEmpty
+        if isVerbatim {
             edits = []
             return
         }
         let protected = Self.ranges(matching: Self.protectedPattern, in: text)
+            + Self.ranges(matching: Self.emailPattern, in: text)
         let words = Self.ranges(matching: Self.wordPattern, in: text).map {
             Word(text: String(text[$0]).lowercased(), range: $0)
         }
@@ -119,13 +145,12 @@ struct CleanupPlan: Sendable {
     }
 
     func result(approved: [Int] = []) -> String {
+        guard !isVerbatim else { return text }
         let selected = Set(approved)
         let removals = edits.enumerated()
             .filter { $0.element.automatic || selected.contains($0.offset + 1) }
             .map(\.element.range)
             .sorted { $0.lowerBound < $1.lowerBound }
-        guard !removals.isEmpty else { return text }
-
         var output = ""
         var cursor = text.startIndex
         for range in removals {
@@ -133,7 +158,8 @@ struct CleanupPlan: Sendable {
             cursor = max(cursor, range.upperBound)
         }
         output += text[cursor...]
-        return output.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !removals.isEmpty { output = output.trimmingCharacters(in: .whitespacesAndNewlines) }
+        return Self.capitalizeSentences(Self.formatLists(Self.formatEmails(output)))
     }
 
     var modelOptions: [Int] { Array(edits.indices.filter { !edits[$0].automatic }.prefix(8)) }
@@ -150,6 +176,98 @@ struct CleanupPlan: Sendable {
     private static func ranges(matching pattern: NSRegularExpression, in text: String) -> [Range<String.Index>] {
         pattern.matches(in: text, range: NSRange(text.startIndex..., in: text))
             .compactMap { Range($0.range, in: text) }
+    }
+
+    private static func formatEmails(_ text: String) -> String {
+        let source = text as NSString
+        let output = NSMutableString(string: text)
+        let protected = ranges(matching: protectedPattern, in: text).map { NSRange($0, in: text) }
+        for match in emailPattern.matches(in: text, range: NSRange(text.startIndex..., in: text)).reversed() {
+            guard !protected.contains(where: { NSIntersectionRange($0, match.range).length > 0 }) else { continue }
+            let separator = source.substring(with: match.range(at: 2))
+            let mailbox = source.substring(with: match.range(at: 1))
+            let domain = source.substring(with: match.range(at: 3))
+            let dotted = spokenDot.stringByReplacingMatches(in: domain, range: NSRange(location: 0, length: domain.utf16.count), withTemplate: ".")
+            if separator == "@", dotted == domain { continue }
+            if separator.trimmingCharacters(in: .whitespaces).lowercased() == "at", separator != "At" {
+                guard !proseBeforeDomain.contains(mailbox.lowercased()) else { continue }
+                let prefix = source.substring(to: match.range.location)
+                let suffix = source.substring(from: NSMaxRange(match.range))
+                let standalone = prefix.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
+                    suffix.trimmingCharacters(in: .whitespacesAndNewlines.union(.punctuationCharacters)).isEmpty
+                guard dotted != domain || standalone ||
+                    emailCue.firstMatch(in: prefix, range: NSRange(prefix.startIndex..., in: prefix)) != nil
+                else { continue }
+            }
+            output.replaceCharacters(in: match.range, with: "\(mailbox.lowercased())@\(dotted.lowercased())")
+        }
+        return output as String
+    }
+
+    private static func formatLists(_ text: String) -> String {
+        let source = text as NSString
+        let output = NSMutableString(string: text)
+        let protected = ranges(matching: protectedPattern, in: text).map { NSRange($0, in: text) }
+        for match in listPattern.matches(in: text, range: NSRange(text.startIndex..., in: text)).reversed() {
+            guard !protected.contains(where: { NSIntersectionRange($0, match.range).length > 0 }) else { continue }
+            let heading = source.substring(with: match.range(at: 1))
+            let body = source.substring(with: match.range(at: 3))
+            var items: [String] = []
+            var start = body.startIndex
+            for comma in ranges(matching: listComma, in: body) {
+                items.append(body[start..<comma.lowerBound].trimmingCharacters(in: .whitespaces))
+                start = comma.upperBound
+            }
+            items.append(body[start...].trimmingCharacters(in: .whitespaces))
+            let explicitPair = heading.lowercased().contains(" two ")
+            var hasConjunction = false
+            if items.count >= 2, let last = items.last {
+                if last.lowercased().hasPrefix("and ") {
+                    items[items.count - 1] = String(last.dropFirst(4))
+                    hasConjunction = true
+                } else if items.count == 2, let separator = ranges(matching: lastListSeparator, in: last).last {
+                    items.removeLast()
+                    items.append(contentsOf: [String(last[..<separator.lowerBound]), String(last[separator.upperBound...])])
+                }
+            } else if explicitPair,
+                      let separator = ranges(matching: lastListSeparator, in: body).first {
+                items = [String(body[..<separator.lowerBound]), String(body[separator.upperBound...])]
+            }
+            guard items.count >= 2, items.allSatisfy({ !$0.isEmpty }),
+                  items.count >= 3 || explicitPair || hasConjunction || source.substring(with: match.range(at: 2)) == ":"
+            else { continue }
+            let first = items[0]
+            if let lead = ranges(matching: sharedListLead, in: first).first,
+               heading.lowercased().contains(first[lead].lowercased()) {
+                items[0] = String(first[lead.upperBound...])
+            }
+            let punctuation = source.substring(with: match.range(at: 4))
+            if punctuation == "?" || punctuation == "!" { items[items.count - 1] += punctuation }
+            let end = NSMaxRange(match.range)
+            let startsNewLine = source.substring(from: end).first?.isNewline ?? true
+            let paragraphBreak = startsNewLine ? "" : "\n\n"
+            output.replaceCharacters(in: match.range, with: heading + ":\n• " + items.joined(separator: "\n• ") + paragraphBreak)
+        }
+        return output as String
+    }
+
+    private static func capitalizeSentences(_ text: String) -> String {
+        let source = text as NSString
+        let output = NSMutableString(string: text)
+        let protected = (ranges(matching: protectedPattern, in: text) + ranges(matching: emailPattern, in: text))
+            .map { NSRange($0, in: text) }
+        let abbreviations = ranges(matching: abbreviation, in: text).map { NSRange($0, in: text) }
+        for match in sentenceStart.matches(in: text, range: NSRange(text.startIndex..., in: text)).reversed() {
+            let wordRange = match.range(at: 2)
+            let word = source.substring(with: wordRange)
+            guard let first = word.first, !word.dropFirst().contains(where: \.isUppercase),
+                  !protected.contains(where: { NSIntersectionRange($0, wordRange).length > 0 }),
+                  !abbreviations.contains(where: { NSLocationInRange(match.range(at: 1).location, $0) })
+            else { continue }
+            output.replaceCharacters(in: NSRange(location: wordRange.location, length: first.utf16.count),
+                                     with: first.uppercased())
+        }
+        return output as String
     }
 
     private static func horizontalSpace(_ character: Character) -> Bool {
@@ -204,8 +322,9 @@ enum DictationCleanup {
             "\(i + 1). \(asData(plan.markedOption(option)))"
         }.joined(separator: "\n")
         return """
-        In an English voice transcript, choose which bracketed options are accidental stumbles, not things the speaker meant. Delete only accidental repeated words, hesitation in the middle of a sentence, or a wrong comma between a subject and verb.
-        Return the option numbers as a JSON array. Use [] when none.
+        Clean up this English dictation while preserving the speaker's meaning and wording.
+        Choose only bracketed text that is clearly an accidental repeat, a hesitation in the middle of a sentence, or a misplaced comma between a subject and verb. Keep intentional repetition, quoted words, names, addresses, and numbers intact.
+        Return only a JSON array of option numbers to delete. Use [] when none.
 
         Transcript: Put the monitor monitor on the desk.
         Options:

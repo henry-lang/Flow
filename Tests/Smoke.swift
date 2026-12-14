@@ -105,6 +105,28 @@ struct Smoke {
         let absent = BundledCleanupModel(executable: nil, model: nil)
         let fallback = await DictationCleanup.clean(original, using: absent)
         try check(fallback == plan.result(), "Missing model broke rule-based cleanup.")
+        let formattingCases = [
+            ("we shipped it. the team is ready! should we go? yes.",
+             "We shipped it. The team is ready! Should we go? Yes."),
+            ("Use 2.5 and call Dr. smith. then visit https://rift.co. we can start.",
+             "Use 2.5 and call Dr. smith. Then visit https://rift.co. We can start."),
+            ("HenryAtRift.co, Ava at mail dot rift dot co, and jo @ rift.co.",
+             "henry@rift.co, ava@mail.rift.co, and jo@rift.co."),
+            ("Email Henry at Rift.co. then check the website at rift.co.",
+             "Email henry@rift.co. Then check the website at rift.co."),
+            ("find us at rift dot co.", "Find us at rift dot co."),
+            ("Here are some things we need to work on. We need to stabilize the product, create the growth engine, cut down on the team size.",
+             "Here are some things we need to work on:\n• Stabilize the product\n• Create the growth engine\n• Cut down on the team size"),
+            ("Here are two priorities: fix the import and test the release. we start Monday.",
+             "Here are two priorities:\n• Fix the import\n• Test the release\n\nWe start Monday."),
+            ("Here are the tasks, pay $1,000, call Jordan, and email the team.",
+             "Here are the tasks:\n• Pay $1,000\n• Call Jordan\n• Email the team"),
+            ("We bought apples, pears, and oranges.", "We bought apples, pears, and oranges."),
+        ]
+        for (input, expected) in formattingCases {
+            let result = await DictationCleanup.clean(input, using: absent)
+            try check(result == expected, "Expected \(expected.debugDescription); got \(result.debugDescription).")
+        }
         print("Bundled cleanup model and its offline sandbox verified.")
     }
 
@@ -231,15 +253,28 @@ struct Smoke {
         try check(flags(rightCtrl, .control, 2_000) == .press(.control), "Right Control did not start.")
         try check(flags(rightCtrl, [], 2_700) == .release(.control, tapped: false), "A Control hold tried to lock.")
         try check(flags(ctrl, .control, 3_000) == .press(.control), "Control did not start after a hold.")
-        try check(gesture.interrupt() == .cancel(.control), "A Control chord did not cancel.")
-        try check(flags(ctrl, [], 3_050) == nil, "A Control chord tried to lock.")
+        try check(gesture.otherInput() == .otherInput(.control), "A Control shortcut did not report other input.")
+        try check(flags(ctrl, [], 3_050) == .release(.control, tapped: false), "A Control shortcut tried to lock.")
         try check(flags(fn, [.function, .shift], 4_000) == nil, "A modified Fn started.")
         try check(flags(fn, .shift, 4_100) == nil, "A modified Fn inserted.")
         try check(flags(fn, .function, 5_000) == .press(.function), "Fn did not start on a second hold.")
-        try check(flags(ctrl, [.function, .control], 5_100) == .cancel(.function), "Two modifiers did not cancel.")
-        try check(flags(fn, .control, 5_150) == nil, "Partial release began a recording.")
-        try check(flags(ctrl, [], 5_200) == nil, "Release after a chord inserted.")
-        print("Control taps, Fn and Control holds, and shortcut cancellation verified.")
+        try check(flags(ctrl, [.function, .control], 5_100) == .otherInput(.function), "A second modifier did not report other input.")
+        try check(flags(fn, .control, 5_150) == .release(.function, tapped: false), "Releasing Fn with Control down lost the release.")
+        try check(flags(ctrl, [], 5_200) == nil, "Releasing the second modifier produced another action.")
+
+        try check(flags(fn, .function, 6_000) == .press(.function), "Fn did not start before a window switch.")
+        try check(gesture.otherInput() == .otherInput(.function), "A click did not report other input.")
+        try check(gesture.otherInput() == nil, "Another click interrupted the same hold twice.")
+        try check(flags(fn, [], 6_500) == .release(.function, tapped: false), "Clicking lost the Fn release.")
+
+        try check(flags(ctrl, .control, 7_000) == .press(.control), "Control did not start before switching apps.")
+        try check(flags(UInt16(kVK_Command), [.control, .command], 7_300) == .otherInput(.control),
+                  "Command-Tab did not report other input.")
+        try check(flags(ctrl, .command, 7_500) == .release(.control, tapped: false),
+                  "Switching apps lost the Control release.")
+        try check(flags(fn, .function, 8_000) == .press(.function), "Fn did not start after switching apps.")
+        try check(gesture.reset() == .cancel(.function), "A lost keyboard listener did not cancel the hold.")
+        print("Control taps, held dictation across other input, and keyboard listener cancellation verified.")
     }
 
     @MainActor
@@ -270,6 +305,20 @@ struct Smoke {
             field.keyDown(with: keyDown)
         }
         try check(field.string == "Before " + text + " after", "Unicode entry did not replace only the selection.")
+
+        let list = "Here are the things:\n• First item\n• Second item\n\nNext paragraph"
+        let listChunks = TextTarget.typingChunks(for: list, preservingLineBreaks: true)
+        try check(listChunks.allSatisfy { $0.first != 10 && $0.count <= 20 }, "A line break began a keyboard event.")
+        field.string = ""
+        field.setSelectedRange(NSRange(location: 0, length: 0))
+        for chunk in listChunks {
+            guard let event = TextTarget.unicodeEvents(for: chunk)?.first,
+                  let keyDown = NSEvent(cgEvent: event) else {
+                throw Failure(reason: "Could not create a multiline key event.")
+            }
+            field.keyDown(with: keyDown)
+        }
+        try check(field.string == list, "Unicode entry lost the list formatting.")
         print("Clipboard-free Unicode entry verified in an isolated macOS text view.")
     }
 }

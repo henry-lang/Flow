@@ -9,33 +9,32 @@ struct HoldGesture {
     }
 
     enum Action: Equatable {
-        case press(Key), release(Key, tapped: Bool), cancel(Key)
+        case press(Key), release(Key, tapped: Bool), otherInput(Key), cancel(Key)
     }
 
     static let tapDurationNanoseconds: UInt64 = 200_000_000
 
     private static let triggers: NSEvent.ModifierFlags = [.function, .control]
     private static let modifiers: NSEvent.ModifierFlags = [.function, .control, .shift, .option, .command]
-    private var held: (key: Key, since: UInt64)?
-    private var interrupted = false
+    private var held: (key: Key, since: UInt64, usedWithOtherInput: Bool)?
+    private var waitingForRelease = false
 
     mutating func flagsChanged(keyCode: UInt16, flags: NSEvent.ModifierFlags, timestamp: UInt64) -> Action? {
         let flags = flags.intersection(Self.modifiers)
-        if interrupted {
-            interrupted = !flags.intersection(Self.triggers).isEmpty
+        if waitingForRelease {
+            waitingForRelease = !flags.intersection(Self.triggers).isEmpty
             return nil
         }
 
         if let held {
             if !flags.contains(held.key.flag) {
                 self.held = nil
-                interrupted = !flags.intersection(Self.triggers).isEmpty
-                guard flags.isEmpty else { return .cancel(held.key) }
-                let isTap = held.key == .control && timestamp >= held.since &&
-                    timestamp - held.since < Self.tapDurationNanoseconds
+                waitingForRelease = !flags.intersection(Self.triggers).isEmpty
+                let isTap = held.key == .control && flags.isEmpty && !held.usedWithOtherInput &&
+                    timestamp >= held.since && timestamp - held.since < Self.tapDurationNanoseconds
                 return .release(held.key, tapped: isTap)
             }
-            return flags == held.key.flag ? nil : interrupt()
+            return flags == held.key.flag ? nil : otherInput()
         }
 
         let key: Key
@@ -46,18 +45,23 @@ struct HoldGesture {
         }
         guard flags.contains(key.flag) else { return nil }
         guard flags == key.flag else {
-            interrupted = true
+            waitingForRelease = true
             return nil
         }
-        held = (key, timestamp)
+        held = (key, timestamp, false)
         return .press(key)
     }
 
-    mutating func interrupt() -> Action? {
-        guard let held else { return nil }
-        self.held = nil
-        interrupted = true
-        return .cancel(held.key)
+    mutating func otherInput() -> Action? {
+        guard let held, !held.usedWithOtherInput else { return nil }
+        self.held?.usedWithOtherInput = true
+        return .otherInput(held.key)
+    }
+
+    mutating func reset() -> Action? {
+        let canceled = held.map { Action.cancel($0.key) }
+        self = HoldGesture()
+        return canceled
     }
 }
 
@@ -126,10 +130,9 @@ final class Hotkey {
             let flags = NSEvent.ModifierFlags(rawValue: UInt(event.flags.rawValue))
             change = gesture.flagsChanged(keyCode: code, flags: flags, timestamp: event.timestamp)
         case .keyDown:
-            change = gesture.interrupt()
+            change = gesture.otherInput()
         case .tapDisabledByTimeout, .tapDisabledByUserInput:
-            change = gesture.interrupt()
-            gesture = HoldGesture()
+            change = gesture.reset()
             if let tap { CGEvent.tapEnable(tap: tap, enable: true) }
         default:
             return
@@ -142,18 +145,17 @@ final class Hotkey {
     private func monitorMouse() {
         let mask: NSEvent.EventTypeMask = [.leftMouseDown, .rightMouseDown, .otherMouseDown]
         let global = NSEvent.addGlobalMonitorForEvents(matching: mask) { [weak self] _ in
-            MainActor.assumeIsolated { self?.interrupt() }
+            MainActor.assumeIsolated { self?.handleOtherInput() }
         }
         let local = NSEvent.addLocalMonitorForEvents(matching: mask) { [weak self] event in
-            self?.interrupt()
+            self?.handleOtherInput()
             return event
         }
         mouseMonitors = [global, local].compactMap { $0 }
     }
 
-    private func interrupt() {
-        let change = gesture.interrupt()
-        deliver(change)
+    private func handleOtherInput() {
+        deliver(gesture.otherInput())
     }
 
     private func deliver(_ change: HoldGesture.Action?) {
