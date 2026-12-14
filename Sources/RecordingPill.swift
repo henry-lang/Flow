@@ -24,13 +24,13 @@ final class RecordingPill {
         panel.level = .floating
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient, .ignoresCycle]
         panel.contentView = waveform
-        panel.setAccessibilityLabel("Dictation is listening")
+        panel.setAccessibilityLabel("Flow is listening")
     }
 
     func show(on screen: NSScreen?, microphone: Microphone) {
         display = screen ?? NSScreen.main
         waveform.reset()
-        present(width: Self.size.width, label: "Dictation is listening")
+        present(width: Self.size.width, label: "Flow is listening")
         animation = Task { [weak waveform, weak microphone] in
             while !Task.isCancelled, let waveform, let microphone {
                 waveform.update(rms: microphone.inputRMS)
@@ -41,7 +41,7 @@ final class RecordingPill {
 
     func lock() {
         waveform.isLocked = true
-        panel.setAccessibilityLabel("Dictation locked. Tap Control to finish.")
+        panel.setAccessibilityLabel("Flow is locked. Press Control to finish.")
     }
 
     func showLoading() {

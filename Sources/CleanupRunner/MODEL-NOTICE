@@ -1,0 +1,4 @@
+SmolLM2-135M-Instruct, by Hugging Face, available under Apache License 2.0.
+Original model: https://huggingface.co/HuggingFaceTB/SmolLM2-135M-Instruct
+This bundle uses bartowski's Q4_0 quantization:
+https://huggingface.co/bartowski/SmolLM2-135M-Instruct-GGUF/tree/09816acd5d99df7be770d85ea30822623dab342c

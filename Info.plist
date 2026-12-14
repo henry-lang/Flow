@@ -5,26 +5,26 @@
     <key>CFBundleDevelopmentRegion</key>
     <string>en</string>
     <key>CFBundleDisplayName</key>
-    <string>Dictation</string>
+    <string>Flow</string>
     <key>CFBundleExecutable</key>
-    <string>Dictation</string>
+    <string>Flow</string>
+    <key>CFBundleIconFile</key>
+    <string>Flow.icns</string>
     <key>CFBundleIdentifier</key>
     <string>local.offlinedictation.Dictation</string>
     <key>CFBundleName</key>
-    <string>Dictation</string>
+    <string>Flow</string>
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>1.1.1</string>
+    <string>1.1.3</string>
     <key>CFBundleVersion</key>
-    <string>5</string>
+    <string>7</string>
     <key>LSMinimumSystemVersion</key>
     <string>14.0</string>
-    <key>LSUIElement</key>
-    <true/>
     <key>NSAudioCaptureUsageDescription</key>
-    <string>Dictation records system audio when you start a meeting recording. Audio stays on this Mac.</string>
+    <string>Flow records system audio when you start a meeting recording. Audio stays on this Mac.</string>
     <key>NSMicrophoneUsageDescription</key>
-    <string>Dictation records your voice when you start dictation and transcribes it on this Mac.</string>
+    <string>Flow records your voice when you start dictation and transcribes it on this Mac.</string>
 </dict>
 </plist>

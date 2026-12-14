@@ -7,10 +7,13 @@ backend=.build/whisper
 model=.local/ggml-small-q5_1.bin
 minimum=14.0
 meeting=.local/meeting-inputs
+cleanup=.local/cleanup
+llama_backend=.build/llama-cleanup
 diarizer="$meeting/sherpa-onnx-v2.0.4-osx-universal2-static-no-tts-lib/lib"
 
 if [[ ! -f $vendor/include/whisper.h || ! -f $model || ! -f $diarizer/libonnxruntime.a ||
-      ! -f $meeting/segmentation.onnx || ! -f $meeting/embedding.onnx ]]; then
+      ! -f $meeting/segmentation.onnx || ! -f $meeting/embedding.onnx ||
+      ! -f $cleanup/llama/include/llama.h || ! -f $cleanup/cleanup.gguf || ! -f $cleanup/model-LICENSE ]]; then
     echo 'Build inputs are missing. See README.md for one-time setup.' >&2
     exit 1
 fi
@@ -22,6 +25,19 @@ cmake -S "$vendor" -B "$backend" \
     -DWHISPER_BUILD_IS_DEV=OFF -DWHISPER_BUILD_SERVER=OFF -DWHISPER_CURL=OFF -DWHISPER_ALL_WARNINGS=OFF \
     -DGGML_OPENMP=OFF -DGGML_NATIVE=OFF -DGGML_RPC=OFF -DGGML_METAL_EMBED_LIBRARY=ON
 cmake --build "$backend" --config Release --parallel "$(sysctl -n hw.logicalcpu)"
+
+cmake -S "$cleanup/llama" -B "$llama_backend" \
+    -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_DEPLOYMENT_TARGET="$minimum" -DBUILD_SHARED_LIBS=OFF \
+    -DLLAMA_BUILD_COMMON=OFF -DLLAMA_BUILD_TOOLS=OFF -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_EXAMPLES=OFF \
+    -DLLAMA_BUILD_SERVER=OFF -DLLAMA_CURL=OFF -DGGML_METAL=OFF -DGGML_BLAS=OFF -DGGML_NATIVE=OFF \
+    -DGGML_OPENMP=OFF -DGGML_RPC=OFF
+cmake --build "$llama_backend" --target llama --parallel "$(sysctl -n hw.logicalcpu)"
+
+xcrun clang++ -std=c++17 -O2 -Wall -Wextra -Werror -mmacosx-version-min="$minimum" \
+    -I "$cleanup/llama/include" -I "$cleanup/llama/ggml/include" \
+    Sources/CleanupRunner/main.cpp "$llama_backend/src/libllama.a" \
+    "$llama_backend/ggml/src/libggml.a" "$llama_backend/ggml/src/libggml-cpu.a" \
+    "$llama_backend/ggml/src/libggml-base.a" -framework Accelerate -o .build/FlowCleanup
 
 compile() {
     xcrun swiftc -swift-version 6 -warnings-as-errors -O \
@@ -43,25 +59,32 @@ compile() {
 
 if [[ ${1:-} == --test ]]; then
     compile Sources/Audio.swift Sources/LocalOnly.swift Sources/Hotkey.swift Sources/TextInsertion.swift Sources/Whisper.swift \
-        Sources/Library.swift Sources/SpeakerDiarization.swift Sources/MeetingCapture.swift \
-        Tests/Smoke.swift -o .build/DictationSmoke
-    exec .build/DictationSmoke "$model" "$vendor/samples/jfk.wav" "$meeting"
+        Sources/Library.swift Sources/UsageStats.swift Sources/SpeakerDiarization.swift Sources/MeetingCapture.swift \
+        Sources/DictationCleanup.swift Sources/BundledCleanupModel.swift Tests/Smoke.swift -o .build/DictationSmoke
+    exec .build/DictationSmoke "$model" "$vendor/samples/jfk.wav" "$meeting" ".build/FlowCleanup" "$cleanup/cleanup.gguf"
 fi
 
 mkdir -p dist
-stage=$(mktemp -d dist/.dictation.XXXXXX)
+stage=$(mktemp -d dist/.flow.XXXXXX)
 trap 'rm -rf "$stage"' EXIT
-app="$stage/Dictation.app"
+app="$stage/Flow.app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
-compile Sources/*.swift -o "$app/Contents/MacOS/Dictation"
+compile Sources/*.swift -o "$app/Contents/MacOS/Flow"
 cp Info.plist "$app/Contents/"
+cp Branding/flow-logo.svg Branding/Flow.icns "$app/Contents/Resources/"
 cp "$model" LICENSE MODEL-LICENSE "$app/Contents/Resources/"
+cp .build/FlowCleanup "$app/Contents/MacOS/"
+cp "$cleanup/cleanup.gguf" "$app/Contents/Resources/"
+cp "$cleanup/model-LICENSE" "$app/Contents/Resources/cleanup-model-LICENSE"
+cp "$cleanup/llama/LICENSE" "$app/Contents/Resources/llama.cpp-LICENSE"
+cp Sources/CleanupRunner/MODEL-NOTICE "$app/Contents/Resources/cleanup-model-NOTICE"
 cp "$vendor/LICENSE" "$app/Contents/Resources/whisper.cpp-LICENSE"
 cp "$meeting"/{segmentation.onnx,embedding.onnx,*-LICENSE} "$app/Contents/Resources/"
 identity=${DICTATION_SIGNING_IDENTITY:-}
 if [[ -z $identity && -f .local/signing-identity ]]; then
     identity=$(<.local/signing-identity)
 fi
+codesign --force --sign "${identity:--}" --timestamp=none "$app/Contents/MacOS/FlowCleanup"
 codesign --force --sign "${identity:--}" --timestamp=none "$app"
-codesign --verify --strict "$app"
-ditto "$app" dist/Dictation.app
+codesign --verify --deep --strict "$app"
+ditto "$app" dist/Flow.app

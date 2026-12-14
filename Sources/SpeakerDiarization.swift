@@ -13,7 +13,7 @@ enum MeetingError: LocalizedError {
 
     var errorDescription: String? {
         switch self {
-        case .noMicrophone: "Allow Dictation to use the microphone in System Settings."
+        case .noMicrophone: "Allow Flow to use the microphone in System Settings."
         case .unavailable: "System audio recording requires macOS 14.2 or later."
         case .unsupportedFormat: "The selected audio device format is unsupported."
         case .noAudio: "No audio was captured. Check microphone and system audio permissions in System Settings."

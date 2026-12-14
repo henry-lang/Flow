@@ -27,8 +27,10 @@ struct LibraryEntry: Identifiable, Codable, Sendable {
 @Observable
 final class TranscriptLibrary {
     private(set) var entries: [LibraryEntry] = []
+    private(set) var unsavedDictations: [String: DictationUsage] = [:]
     private(set) var loadError: String?
     let directory: URL
+    private var usageLoadError: (any Error)?
 
     init(directory: URL? = nil) {
         self.directory = directory ?? URL.applicationSupportDirectory
@@ -50,9 +52,26 @@ final class TranscriptLibrary {
         } catch {
             loadError = "The local library could not be opened. \(error.localizedDescription)"
         }
+        if FileManager.default.fileExists(atPath: usageURL.path) {
+            do {
+                unsavedDictations = try PropertyListDecoder().decode([String: DictationUsage].self,
+                    from: Data(contentsOf: usageURL))
+            } catch {
+                usageLoadError = error
+                loadError = loadError ?? "The local dictation counts could not be opened."
+            }
+        }
     }
 
-    func saveDictation(_ text: String, at date: Date = .now) throws {
+    func recordDictation(_ text: String, saveTranscript: Bool, at date: Date = .now) throws {
+        guard saveTranscript else {
+            if let usageLoadError { throw usageLoadError }
+            var updated = unsavedDictations
+            updated[DictationUsage.dayKey(for: date), default: DictationUsage()].add(text)
+            try PropertyListEncoder().encode(updated).write(to: usageURL, options: .atomic)
+            unsavedDictations = updated
+            return
+        }
         let words = text.split(whereSeparator: \.isWhitespace)
         let title = words.prefix(8).joined(separator: " ")
         let line = TranscriptLine(time: 0, end: 0, text: text)
@@ -73,6 +92,8 @@ final class TranscriptLibrary {
     func audioURL(for id: UUID) -> URL {
         directory.appending(path: id.uuidString).appendingPathExtension("caf")
     }
+
+    private var usageURL: URL { directory.appending(path: "Usage.plist") }
 
     private func metadataURL(for id: UUID) -> URL {
         directory.appending(path: id.uuidString).appendingPathExtension("json")

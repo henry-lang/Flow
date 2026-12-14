@@ -4,18 +4,21 @@ import os
 import SwiftUI
 
 @MainActor
-final class DictationApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
+final class DictationApp: NSObject, NSApplicationDelegate, NSMenuDelegate, NSToolbarDelegate {
     private enum Phase: Equatable { case loading, ready, recording, transcribing, unavailable }
 
     private enum Setup: String {
         case accessibility, inputMonitoring, listenerUnavailable, microphone, ready
     }
 
+    private static let wordmarkItem = NSToolbarItem.Identifier("FlowWordmark")
+
     private let logger = Logger(subsystem: "local.offlinedictation.Dictation", category: "Setup")
     private let dictationLog = Logger(subsystem: "local.offlinedictation.Dictation", category: "Dictation")
     private let whisper = Whisper()
     private let library = TranscriptLibrary()
     private lazy var meetings = Meetings(library: library, whisper: whisper)
+    private lazy var libraryWordmark = Bundle.main.image(forResource: "flow-logo")
     private var libraryWindow: NSWindow?
     private let pill = RecordingPill()
     private let menu = NSMenu()
@@ -50,12 +53,16 @@ final class DictationApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var processing: Task<Void, Never>?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        if let url = Bundle.main.url(forResource: "Flow", withExtension: "icns"),
+           let icon = NSImage(contentsOf: url) {
+            NSApp.applicationIconImage = icon
+        }
         menu.delegate = self
         menu.autoenablesItems = false
         accessibility.target = self
         inputMonitoring.target = self
         microphonePermission.target = self
-        let quit = NSMenuItem(title: "Quit Dictation", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        let quit = NSMenuItem(title: "Quit Flow", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         quit.target = NSApp
         for row in [status, accessibility, inputMonitoring, microphonePermission, .separator(), quit] { menu.addItem(row) }
         item.button?.target = self
@@ -121,7 +128,16 @@ final class DictationApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 950, height: 640),
                                   styleMask: [.titled, .closable, .miniaturizable, .resizable],
                                   backing: .buffered, defer: false)
-            window.title = "Dictation"
+            window.title = "Flow"
+            if libraryWordmark != nil {
+                let toolbar = NSToolbar(identifier: "LibraryToolbar")
+                toolbar.delegate = self
+                toolbar.displayMode = .iconOnly
+                toolbar.centeredItemIdentifiers = [Self.wordmarkItem]
+                window.titleVisibility = .hidden
+                window.toolbarStyle = .unifiedCompact
+                window.toolbar = toolbar
+            }
             let controller = NSHostingController(rootView: content)
             controller.sizingOptions = []
             window.contentViewController = controller
@@ -131,8 +147,37 @@ final class DictationApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
             window.center()
             libraryWindow = window
         }
+        guard let libraryWindow else { return }
+        libraryWindow.deminiaturize(nil)
+        libraryWindow.makeKeyAndOrderFront(nil)
         NSApp.activate()
-        libraryWindow?.makeKeyAndOrderFront(nil)
+        if !NSApp.isActive {
+            libraryWindow.orderFrontRegardless()
+        }
+    }
+
+    func toolbarDefaultItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
+        [Self.wordmarkItem]
+    }
+
+    func toolbarAllowedItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
+        toolbarDefaultItemIdentifiers(toolbar)
+    }
+
+    func toolbar(_ toolbar: NSToolbar, itemForItemIdentifier identifier: NSToolbarItem.Identifier,
+                 willBeInsertedIntoToolbar flag: Bool) -> NSToolbarItem? {
+        guard identifier == Self.wordmarkItem, let image = libraryWordmark else { return nil }
+
+        image.size = NSSize(width: 58, height: 58 * image.size.height / image.size.width)
+        image.isTemplate = true
+        let wordmark = NSImageView(image: image)
+        wordmark.contentTintColor = .labelColor
+
+        let item = NSToolbarItem(itemIdentifier: identifier)
+        item.label = "Flow"
+        item.view = wordmark
+        item.isBordered = false
+        return item
     }
 
     private func beginMeeting() {
@@ -216,11 +261,11 @@ final class DictationApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func showReady() {
         switch setup {
         case .accessibility:
-            show(.ready, "Dictation needs Accessibility access.", warning: true)
+            show(.ready, "Flow needs Accessibility access.", warning: true)
         case .inputMonitoring:
-            show(.ready, "Dictation needs Input Monitoring for Fn and Control.", warning: true)
+            show(.ready, "Flow needs Input Monitoring for Fn and Control.", warning: true)
         case .listenerUnavailable:
-            show(.ready, "Keyboard listener unavailable. Quit and reopen Dictation.", warning: true)
+            show(.ready, "Keyboard listener unavailable. Quit and reopen Flow.", warning: true)
         case .microphone:
             show(.ready, "Enable the microphone to dictate.", warning: true)
         case .ready:
@@ -249,7 +294,7 @@ final class DictationApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
         }
 
-        let description = "Dictation · \(meetingRecording ? "Meeting recording" : detail)"
+        let description = "Flow · \(meetingRecording ? "Meeting recording" : detail)"
         let image = NSImage(systemSymbolName: symbol, accessibilityDescription: description)
         image?.isTemplate = true
         item.button?.image = image
@@ -365,18 +410,22 @@ final class DictationApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         processing = Task {
             defer { processing = nil }
             do {
-                let text = try await whisper.transcribe(clip)
+                let language = TranscriptionLanguage.selected
+                var text = try await whisper.transcribe(clip, language: language)
+                guard !Task.isCancelled else { return }
+                if language == .english, UserDefaults.standard.object(forKey: DictationCleanup.preference) as? Bool ?? true {
+                    text = await DictationCleanup.clean(text)
+                }
                 guard !Task.isCancelled else { return }
                 guard !text.isEmpty else {
                     showFailure("No speech detected", reason: "emptyTranscript")
                     return
                 }
-                if UserDefaults.standard.object(forKey: "saveDictations") as? Bool ?? true {
-                    do {
-                        try library.saveDictation(text)
-                    } catch {
-                        dictationLog.error("Could not save the local transcript.")
-                    }
+                let saveTranscript = UserDefaults.standard.object(forKey: "saveDictations") as? Bool ?? true
+                do {
+                    try library.recordDictation(text, saveTranscript: saveTranscript)
+                } catch {
+                    dictationLog.error("Could not save the local dictation history: \(error.localizedDescription)")
                 }
                 await pill.fadeBeforeInsertion()
                 guard !Task.isCancelled else { return }
@@ -439,14 +488,13 @@ struct Main {
             try denyNetworkAccess()
         } catch {
             let alert = NSAlert()
-            alert.messageText = "Dictation could not start"
+            alert.messageText = "Flow could not start"
             alert.informativeText = error.localizedDescription
             alert.runModal()
             return
         }
         let application = NSApplication.shared
         let delegate = DictationApp()
-        application.setActivationPolicy(.accessory)
         application.delegate = delegate
         withExtendedLifetime(delegate) { application.run() }
     }

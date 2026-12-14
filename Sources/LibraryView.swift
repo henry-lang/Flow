@@ -4,6 +4,7 @@ import SwiftUI
 enum LibraryPane: String, CaseIterable, Identifiable {
     case transcripts = "Transcripts"
     case meetings = "Meetings"
+    case stats = "Stats"
     case settings = "Settings"
 
     var id: Self { self }
@@ -12,6 +13,7 @@ enum LibraryPane: String, CaseIterable, Identifiable {
         switch self {
         case .transcripts: "text.alignleft"
         case .meetings: "person.2"
+        case .stats: "chart.bar.xaxis"
         case .settings: "gearshape"
         }
     }
@@ -29,12 +31,17 @@ struct LibraryView: View {
 
     @AppStorage("saveDictations") private var saveDictations = true
     @AppStorage(TranscriptionLanguage.preference) private var language = TranscriptionLanguage.english
+    @AppStorage(DictationCleanup.preference) private var cleanUp = true
     @State private var pane: LibraryPane? = .transcripts
     @State private var selection: UUID?
 
     private var section: LibraryPane { pane ?? .transcripts }
     private var listed: [LibraryEntry] {
-        library.entries.filter { section == .meetings ? $0.kind == .meeting : $0.kind == .transcript }
+        switch section {
+        case .transcripts: library.entries.filter { $0.kind == .transcript }
+        case .meetings: library.entries.filter { $0.kind == .meeting }
+        case .stats, .settings: []
+        }
     }
 
     var body: some View {
@@ -63,10 +70,14 @@ struct LibraryView: View {
             }
             Divider()
 
-            if section == .settings {
+            switch section {
+            case .settings:
                 settings
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else {
+            case .stats:
+                StatsView(entries: library.entries, unsavedDictations: library.unsavedDictations)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            case .transcripts, .meetings:
                 entryList
                     .frame(width: 244)
                 Divider()
@@ -163,9 +174,13 @@ struct LibraryView: View {
                         Text(option.label).tag(option)
                     }
                 }
+                Toggle("Clean up English dictation", isOn: $cleanUp)
+                    .disabled(language != .english)
+                    .help("Removes fillers and accidental repeats without changing your wording.")
             }
             Section("Library") {
                 Toggle("Save dictated transcripts", isOn: $saveDictations)
+                    .help("When off, Stats keeps only daily dictation and word counts on this Mac.")
                 Button("Show Library in Finder") {
                     NSWorkspace.shared.activateFileViewerSelecting([library.directory])
                 }
@@ -181,7 +196,7 @@ struct LibraryView: View {
                 LabeledContent("Start or stop hands-free dictation", value: "Tap Control")
             }
             Section {
-                Button("Quit Dictation") { NSApp.terminate(nil) }
+                Button("Quit Flow") { NSApp.terminate(nil) }
                     .disabled(meetings.state == .starting || meetings.state == .saving)
             }
         }

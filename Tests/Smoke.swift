@@ -17,7 +17,7 @@ struct Smoke {
     @MainActor
     static func main() async throws {
         let arguments = CommandLine.arguments
-        try check(arguments.count == 4, "Expected model, speech sample and meeting model paths.")
+        try check(arguments.count == 6, "Expected speech, meeting and bundled cleanup model paths.")
         try denyNetworkAccess()
         try checkNetworkDenial()
 
@@ -46,9 +46,19 @@ struct Smoke {
         try check(automatic.lowercased().contains("fellow americans"), "Automatic language detection failed.")
         print("Forced English and automatic on-device transcription verified.")
 
+        let helper = URL(fileURLWithPath: arguments[4])
+        let localModel = BundledCleanupModel(executable: helper, model: URL(fileURLWithPath: arguments[5]))
+        let probe = Process()
+        probe.executableURL = helper
+        probe.arguments = ["--probe-sandbox"]
+        try probe.run()
+        probe.waitUntilExit()
+        try check(probe.terminationStatus == 0, "Cleanup helper can open a network connection.")
+        try await checkCleanup(using: localModel)
         try checkHoldGestures()
         try checkDirectTyping()
         try checkLibraryAndMixer()
+        try checkUsageStats()
         let resources = URL(fileURLWithPath: arguments[3], isDirectory: true)
         let sample = resources.appending(path: "two-speakers.wav")
         if FileManager.default.fileExists(atPath: sample.path) {
@@ -70,12 +80,40 @@ struct Smoke {
         }
     }
 
+    private static func checkCleanup(using model: BundledCleanupModel) async throws {
+        let original = "Um, I, I, think we we can, um, start now,, please."
+        let plan = CleanupPlan(text: original)
+        try check(plan.result() == "I think we can start now, please.", "Basic cleanup changed the wording or left a stumble.")
+        let quotes = #"She said "um" and added that that example had had time to work."#
+        try check(CleanupPlan(text: quotes).result(approved: [1, 2, 3, 4]) == quotes,
+                  "Cleanup changed quoted or grammatical repetition.")
+        try check(CleanupPlan(text: "I need to I need to see the plan.").result() == "I need to see the plan.",
+                  "Cleanup missed a clearly repeated phrase.")
+        try check(CleanupPlan(text: "Um.").result().isEmpty, "Filler-only speech should insert nothing.")
+        try check(CleanupPlan(text: "Use 0..10 and remember https://example.org/a.").result() ==
+                  "Use 0..10 and remember https://example.org/a.", "Cleanup changed a code range or URL.")
+        let optional = "I, can finish the first draft."
+        try check(CleanupPlan(text: optional).result(approved: [1, 99]) == "I can finish the first draft.",
+                  "Model proposals were not constrained to known deletions.")
+        let cleaned = await DictationCleanup.clean(optional, using: model)
+        try check(cleaned == "I can finish the first draft.", "Bundled model did not select the faulty comma.")
+        let repeated = await DictationCleanup.clean("Send the invoice invoice on Monday.", using: model)
+        try check(repeated == "Send the invoice on Monday.", "Bundled model did not select the accidental repeat.")
+        let verbatim = "Write down one one two."
+        let kept = await DictationCleanup.clean(verbatim, using: model)
+        try check(kept == verbatim, "Cleanup changed a dictated number.")
+        let absent = BundledCleanupModel(executable: nil, model: nil)
+        let fallback = await DictationCleanup.clean(original, using: absent)
+        try check(fallback == plan.result(), "Missing model broke rule-based cleanup.")
+        print("Bundled cleanup model and its offline sandbox verified.")
+    }
+
     @MainActor
     private static func checkLibraryAndMixer() throws {
         let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let library = TranscriptLibrary(directory: root)
-        try library.saveDictation("A local library entry.")
+        try library.recordDictation("A local library entry.", saveTranscript: true)
         let id = UUID()
         let date = Date.now.addingTimeInterval(1)
         try library.save(LibraryEntry(id: id, kind: .meeting, createdAt: date, title: "Meeting", duration: 0.1))
@@ -111,6 +149,46 @@ struct Smoke {
         try check(abs(buffer.floatChannelData![0][500] - 0.5) < 0.02,
                   "The saved meeting audio lost either the microphone or system channel.")
         print("Local library reopening and two-input audio recording verified.")
+    }
+
+    @MainActor
+    private static func checkUsageStats() throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let library = TranscriptLibrary(directory: root)
+        let timeZone = TimeZone.autoupdatingCurrent
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = timeZone
+        let now = calendar.date(from: DateComponents(year: 2026, month: 3, day: 9, hour: 20))!
+        let yesterday = calendar.date(byAdding: .day, value: -1, to: now)!
+        let firstDay = calendar.date(byAdding: .day, value: -364, to: now)!
+        let tooOld = calendar.date(byAdding: .day, value: -365, to: now)!
+        let tomorrow = calendar.date(byAdding: .day, value: 1, to: now)!
+        try library.recordDictation("A saved transcript.", saveTranscript: true, at: firstDay)
+        try library.recordDictation("An older transcript.", saveTranscript: true, at: tooOld)
+        try library.recordDictation("A future transcript.", saveTranscript: true, at: tomorrow)
+        let privateText = "Words stay private!"
+        try library.recordDictation(privateText, saveTranscript: false, at: now)
+        try library.recordDictation("Two more", saveTranscript: false, at: now)
+        try library.save(LibraryEntry(id: UUID(), kind: .meeting, createdAt: yesterday, title: "Meeting", duration: 90))
+        try library.save(LibraryEntry(id: UUID(), kind: .meeting, createdAt: now, title: "Incomplete"))
+
+        let reopened = TranscriptLibrary(directory: root)
+        try check(reopened.loadError == nil && reopened.entries.count == 5,
+                  "Daily counts appeared as transcript entries or prevented the library from reopening.")
+        let usageFile = try Data(contentsOf: root.appending(path: "Usage.plist"))
+        try check(usageFile.range(of: Data(privateText.utf8)) == nil, "An unsaved transcript was written to the usage file.")
+        let counts = reopened.unsavedDictations.values.first
+        try check(counts?.count == 2 && counts?.words == 5, "Unsaved dictation totals did not survive reopening.")
+        let stats = UsageStats(entries: reopened.entries, unsavedDictations: reopened.unsavedDictations,
+                               now: now, timeZone: timeZone)
+        try check(stats.days.count == 365 && stats.days.first?.date == calendar.startOfDay(for: firstDay),
+                  "The activity calendar lost a day or started outside its 365-day window.")
+        try check(stats.activeDays == 3 && stats.dictations == 3 && stats.words == 8,
+                  "Daily activity did not combine saved and unsaved dictations correctly.")
+        try check(stats.meetings == 1 && stats.meetingDuration == 90 && stats.weeks.last?.meetings == 1 &&
+                  stats.weeks.last?.dictations == 2, "Weekly activity or meeting totals were incorrect.")
+        print("Daily and weekly usage verified, including private dictation counts.")
     }
 
     private static func checkNetworkDenial() throws {

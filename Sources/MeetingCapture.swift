@@ -28,14 +28,14 @@ actor MeetingRecorder {
                 UInt32(MemoryLayout<pid_t>.size), &pid, &processSize, &selfProcess)
             let description = CATapDescription(monoGlobalTapButExcludeProcesses:
                 status == noErr && selfProcess != kAudioObjectUnknown ? [selfProcess] : [])
-            description.name = "Dictation System Audio"
+            description.name = "Flow System Audio"
             description.isPrivate = true
             description.muteBehavior = .unmuted
 
             do {
                 try checkAudio(AudioHardwareCreateProcessTap(description, &tap), "start the system audio tap")
                 let definition: [String: Any] = [
-                    kAudioAggregateDeviceNameKey: "Dictation Meeting Audio",
+                    kAudioAggregateDeviceNameKey: "Flow Meeting Audio",
                     kAudioAggregateDeviceUIDKey: UUID().uuidString,
                     kAudioAggregateDeviceMainSubDeviceKey: microphoneUID,
                     kAudioAggregateDeviceIsPrivateKey: true,
@@ -104,7 +104,7 @@ actor MeetingRecorder {
         }
     }
 
-    // The type is availability-gated, so the rest of Dictation still runs on 14.0.
+    // The type is availability-gated, so the rest of Flow still runs on 14.0.
     private var active: AnyObject?
 
     func start(url: URL) throws {

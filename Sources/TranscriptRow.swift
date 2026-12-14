@@ -59,8 +59,8 @@ struct TranscriptRow: View {
                 Image(systemName: copied ? "checkmark" : "doc.on.doc")
                     .font(.system(size: 12, weight: .semibold))
                     .foregroundStyle(copied ? Color.green : Color.secondary)
-                    .contentTransition(reduceMotion ? .opacity : .symbolEffect(.replace))
-                    .symbolEffect(.bounce, options: .nonRepeating, value: reduceMotion ? 0 : pulse)
+                    .contentTransition(reduceMotion ? .opacity : .symbolEffect(.replace, options: .speed(2)))
+                    .symbolEffect(.bounce, options: .nonRepeating.speed(2), value: reduceMotion ? 0 : pulse)
                     .frame(width: 28, height: 28)
                     .background {
                         if copied {
@@ -81,14 +81,14 @@ struct TranscriptRow: View {
     private func copy() {
         guard canCopy, TranscriptClipboard.copy(entry.lines.map(\.text).joined(separator: "\n")) else { return }
         reset?.cancel()
-        withAnimation(reduceMotion ? .easeOut(duration: 0.15) : .spring(response: 0.31, dampingFraction: 0.64)) {
+        withAnimation(reduceMotion ? .easeOut(duration: 0.08) : .spring(response: 0.16, dampingFraction: 0.76)) {
             copied = true
             pulse &+= 1
         }
         reset = Task {
-            try? await Task.sleep(for: .seconds(1.6))
+            try? await Task.sleep(for: .seconds(0.8))
             guard !Task.isCancelled else { return }
-            withAnimation(.easeOut(duration: 0.22)) { copied = false }
+            withAnimation(.easeOut(duration: 0.12)) { copied = false }
         }
     }
 }

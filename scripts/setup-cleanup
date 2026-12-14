@@ -1,0 +1,32 @@
+#!/bin/bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+mkdir -p .local/cleanup
+cd .local/cleanup
+
+fetch() {
+    local file=$1 hash=$2 url=$3 temp
+    if [[ -f $file ]] && printf '%s  %s\n' "$hash" "$file" | shasum -a 256 --check --status; then
+        return
+    fi
+    temp=$(mktemp .download.XXXXXX)
+    if curl --fail --location --retry 2 "$url" --output "$temp" &&
+        printf '%s  %s\n' "$hash" "$temp" | shasum -a 256 --check; then
+        mv "$temp" "$file"
+    else
+        rm -f "$temp"
+        return 1
+    fi
+}
+
+revision=1579b02545274244eb159d204218d8dfab37baf0
+fetch llama-source.tar.gz 4dbb399c78926173db017bf6305c2293193d6701def327ecb886790ec8016862 \
+    "https://codeload.github.com/ggml-org/llama.cpp/tar.gz/$revision"
+fetch cleanup.gguf bcc3af2849ad6095af57e9b5cd43775256efdc66e306acb529172f92d0c04b03 \
+    "https://huggingface.co/bartowski/SmolLM2-135M-Instruct-GGUF/resolve/09816acd5d99df7be770d85ea30822623dab342c/SmolLM2-135M-Instruct-Q4_0.gguf"
+
+mkdir -p llama
+tar -xzf llama-source.tar.gz -C llama --strip-components=1
+if [[ ! -f model-LICENSE ]]; then
+    curl -fsSL https://www.apache.org/licenses/LICENSE-2.0.txt -o model-LICENSE
+fi
