@@ -1,0 +1,50 @@
+#!/bin/bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+vendor=Vendor/whisper.cpp
+backend=.build/whisper
+model=.local/ggml-small-q5_1.bin
+minimum=14.0
+
+if [[ ! -f $vendor/include/whisper.h || ! -f $model ]]; then
+    echo 'Build inputs are missing. See README.md for one-time setup.' >&2
+    exit 1
+fi
+printf '%s  %s\n' ae85e4a935d7a567bd102fe55afc16bb595bdb618e11b2fc7591bc08120411bb "$model" | shasum -a 256 --check
+
+cmake -S "$vendor" -B "$backend" \
+    -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_DEPLOYMENT_TARGET="$minimum" \
+    -DBUILD_SHARED_LIBS=OFF -DWHISPER_BUILD_TESTS=OFF -DWHISPER_BUILD_EXAMPLES=OFF \
+    -DWHISPER_BUILD_IS_DEV=OFF -DWHISPER_BUILD_SERVER=OFF -DWHISPER_CURL=OFF -DWHISPER_ALL_WARNINGS=OFF \
+    -DGGML_OPENMP=OFF -DGGML_NATIVE=OFF -DGGML_RPC=OFF -DGGML_METAL_EMBED_LIBRARY=ON
+cmake --build "$backend" --config Release --parallel "$(sysctl -n hw.logicalcpu)"
+
+compile() {
+    xcrun swiftc -swift-version 6 -warnings-as-errors -O \
+        -target "$(uname -m)-apple-macosx$minimum" \
+        -I Sources/CWhisper -Xcc "-I$vendor/include" -Xcc "-I$vendor/ggml/include" \
+        "$@" \
+        "$backend/src/libwhisper.a" "$backend/ggml/src/libggml.a" \
+        "$backend/ggml/src/libggml-cpu.a" "$backend/ggml/src/libggml-base.a" \
+        "$backend/ggml/src/ggml-blas/libggml-blas.a" "$backend/ggml/src/ggml-metal/libggml-metal.a" \
+        -lc++ -framework Accelerate -framework Metal -framework MetalKit
+}
+
+if [[ ${1:-} == --test ]]; then
+    compile Sources/Audio.swift Sources/LocalOnly.swift Sources/Paste.swift Sources/Whisper.swift \
+        Tests/Smoke.swift -o .build/DictationSmoke
+    exec .build/DictationSmoke "$model" "$vendor/samples/jfk.wav"
+fi
+
+mkdir -p dist
+stage=$(mktemp -d dist/.dictation.XXXXXX)
+trap 'rm -rf "$stage"' EXIT
+app="$stage/Dictation.app"
+mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
+compile Sources/*.swift -o "$app/Contents/MacOS/Dictation"
+cp Info.plist "$app/Contents/"
+cp "$model" LICENSE MODEL-LICENSE "$app/Contents/Resources/"
+cp "$vendor/LICENSE" "$app/Contents/Resources/whisper.cpp-LICENSE"
+codesign --force --sign - "$app"
+ditto "$app" dist/Dictation.app

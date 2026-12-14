@@ -1,0 +1,18 @@
+#!/bin/bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+file=.local/ggml-small-q5_1.bin
+hash=ae85e4a935d7a567bd102fe55afc16bb595bdb618e11b2fc7591bc08120411bb
+url=https://huggingface.co/ggerganov/whisper.cpp/resolve/5359861c739e955e79d9a303bcbc70fb988958b1/ggml-small-q5_1.bin
+
+mkdir -p .local
+if [[ -f $file ]] && printf '%s  %s\n' "$hash" "$file" | shasum -a 256 --check --status; then
+    exit 0
+fi
+
+temp=$(mktemp .local/model.XXXXXX)
+trap 'rm -f "$temp"' EXIT
+curl --fail --location --retry 2 "$url" --output "$temp"
+printf '%s  %s\n' "$hash" "$temp" | shasum -a 256 --check
+mv "$temp" "$file"
